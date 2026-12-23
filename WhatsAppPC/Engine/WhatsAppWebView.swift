@@ -640,6 +640,8 @@ struct WhatsAppWebView: UIViewRepresentable {
             switch type {
             case "audioCaptureStart":
                 WhatsAppVoiceModule.shared.configureSession(route: WhatsAppPreferences.shared.audioRoute)
+            case "armKeepAlive":
+                WhatsAppVoiceModule.shared.armBackgroundKeepAlive()
             case "startNativeMic":
                 WhatsAppVoiceModule.shared.startNativeMicCapture()
             case "stopNativeMic":

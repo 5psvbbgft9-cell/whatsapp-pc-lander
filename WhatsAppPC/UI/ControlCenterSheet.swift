@@ -388,6 +388,18 @@ struct ControlCenterSheet: View {
             }
             .tint(emerald)
 
+            Toggle(isOn: $preferences.backgroundKeepAlive) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mantener vivo al vincular (2do plano)")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text("Evita que iOS congele WhatsApp Web al cambiar a WA Business para poner el código de 8 dígitos")
+                        .font(.system(size: 11))
+                        .foregroundColor(textMuted)
+                }
+            }
+            .tint(emerald)
+
             VStack(spacing: 8) {
                 actionButton(title: "Recargar WhatsApp Web", icon: "arrow.clockwise", color: surfaceBG, textColor: .white) {
                     controller.reload()

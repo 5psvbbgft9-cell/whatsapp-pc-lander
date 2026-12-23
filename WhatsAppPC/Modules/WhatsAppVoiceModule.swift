@@ -15,6 +15,7 @@ final class WhatsAppVoiceModule: ObservableObject {
     @Published private(set) var nativeMicActive: Bool = false
     @Published private(set) var nativeMicPacketsSent: Int = 0
     @Published private(set) var nativeMicInputLevelDB: Float = -80.0
+    @Published private(set) var backgroundKeepAliveActive: Bool = false
 
     var onNativeMicPCMChunk: (@Sendable (String, Double) -> Void)?
     var onNativeMicFailed: (@MainActor () -> Void)?
@@ -22,6 +23,11 @@ final class WhatsAppVoiceModule: ObservableObject {
 
     private var interruptionObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
+    private var willResignObserver: NSObjectProtocol?
+    private var didEnterBgObserver: NSObjectProtocol?
+    private var didBecomeActiveObserver: NSObjectProtocol?
+    private var silentKeepAlivePlayer: AVAudioPlayer?
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     private var nativeMicEngine: AVAudioEngine?
     private var nativeMicConfigObserver: NSObjectProtocol?
     private var nativeMicHealthTask: Task<Void, Never>?
@@ -449,6 +455,101 @@ final class WhatsAppVoiceModule: ObservableObject {
         }
     }
 
+    // MARK: - Background Keep-Alive (Same-iPhone WA Business / WhatsApp Pairing)
+
+    /// Generates an in-memory 1-second 8 kHz mono 16-bit WAV with an inaudible -90 dBFS LSB pulse
+    /// so iOS CoreAudio RunningBoard never optimizes away the background audio assertion while
+    /// the user switches to WA Business / WhatsApp on the same iPhone to type the 8-digit pairing code.
+    private static func makeSilentKeepAliveWavData() -> Data {
+        let sampleRate: UInt32 = 8000
+        let numSamples: Int = 8000
+        let dataSize: UInt32 = UInt32(numSamples * 2)
+        let chunkSize: UInt32 = 36 + dataSize
+        var d = Data(capacity: Int(44 + dataSize))
+        func appendLE32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        func appendLE16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        d.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        appendLE32(chunkSize)
+        d.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        d.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        appendLE32(16) // PCM subchunk size
+        appendLE16(1)  // PCM format
+        appendLE16(1)  // mono
+        appendLE32(sampleRate)
+        appendLE32(sampleRate * 2) // byteRate
+        appendLE16(2)  // blockAlign
+        appendLE16(16) // bitsPerSample
+        d.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        appendLE32(dataSize)
+        // Fill with inaudible ±1 LSB alternation (-90 dBFS) so CoreAudio keeps rendering
+        var samples = [UInt8](repeating: 0, count: Int(dataSize))
+        for i in stride(from: 0, to: numSamples, by: 64) {
+            samples[i * 2] = 0x01
+            samples[i * 2 + 1] = 0x00
+        }
+        d.append(contentsOf: samples)
+        return d
+    }
+
+    func armBackgroundKeepAlive() {
+        guard WhatsAppPreferences.shared.backgroundKeepAlive else { return }
+        if silentKeepAlivePlayer == nil {
+            let wav = Self.makeSilentKeepAliveWavData()
+            if let player = try? AVAudioPlayer(data: wav) {
+                player.numberOfLoops = -1
+                player.volume = 0.01
+                player.prepareToPlay()
+                silentKeepAlivePlayer = player
+            }
+        }
+        if !nativeMicActive && WhatsAppPreferences.shared.audioInputRoute != .bluetoothHFP {
+            let session = AVAudioSession.sharedInstance()
+            let hasExt = hasExternalAudioRoute(session: session) || hasBluetoothAvailable(session: session)
+            let opts: AVAudioSession.CategoryOptions = hasExt
+                ? [.allowBluetoothA2DP, .mixWithOthers]
+                : [.allowBluetoothA2DP, .mixWithOthers, .defaultToSpeaker]
+            try? session.setCategory(.playAndRecord, mode: .default, options: opts)
+            try? session.setActive(true, options: [])
+        }
+        if let player = silentKeepAlivePlayer, !player.isPlaying {
+            player.play()
+        }
+        backgroundKeepAliveActive = true
+    }
+
+    func enterBackgroundKeepAlive() {
+        guard WhatsAppPreferences.shared.backgroundKeepAlive else { return }
+        if bgTaskId == .invalid {
+            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "WhatsAppPC.PairingKeepAlive") { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.bgTaskId != .invalid {
+                        UIApplication.shared.endBackgroundTask(self.bgTaskId)
+                        self.bgTaskId = .invalid
+                    }
+                }
+            }
+        }
+        armBackgroundKeepAlive()
+    }
+
+    func leaveBackgroundKeepAlive() {
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+        if let player = silentKeepAlivePlayer, player.isPlaying {
+            player.pause()
+        }
+        backgroundKeepAliveActive = false
+    }
+
     // MARK: - Observers
 
     private func installObservers() {
@@ -474,6 +575,36 @@ final class WhatsAppVoiceModule: ObservableObject {
                         self.scheduleNativeMicRestart(delayNs: 260_000_000)
                     }
                 }
+            }
+        }
+
+        willResignObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.enterBackgroundKeepAlive()
+            }
+        }
+
+        didEnterBgObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.enterBackgroundKeepAlive()
+            }
+        }
+
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.leaveBackgroundKeepAlive()
             }
         }
 

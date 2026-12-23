@@ -113,6 +113,7 @@ final class WhatsAppPreferences: ObservableObject {
         static let audioRoute = "wapc.audioRoute"
         static let audioInputRoute = "wapc.audioInputRoute"
         static let keepScreenAwake = "wapc.keepScreenAwake"
+        static let backgroundKeepAlive = "wapc.backgroundKeepAlive"
     }
 
     @Published var resolutionPreset: WhatsAppResolutionPreset {
@@ -224,6 +225,12 @@ final class WhatsAppPreferences: ObservableObject {
         }
     }
 
+    @Published var backgroundKeepAlive: Bool {
+        didSet {
+            defaults.set(backgroundKeepAlive, forKey: Keys.backgroundKeepAlive)
+        }
+    }
+
     var voiceX10ConfigJSON: String {
         let obj: [String: Any] = [
             "enabled": voiceX10Enabled,
@@ -282,5 +289,6 @@ final class WhatsAppPreferences: ObservableObject {
         let awake = defaults.object(forKey: Keys.keepScreenAwake) as? Bool ?? true
         self.keepScreenAwake = awake
         UIApplication.shared.isIdleTimerDisabled = awake
+        self.backgroundKeepAlive = defaults.object(forKey: Keys.backgroundKeepAlive) as? Bool ?? true
     }
 }
