@@ -1,0 +1,5 @@
+build/
+*.xcodeproj/
+WhatsAppPC/RustLib/*.a
+rust-core/target/
+.DS_Store

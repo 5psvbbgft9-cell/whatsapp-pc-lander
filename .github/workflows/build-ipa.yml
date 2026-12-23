@@ -1,0 +1,139 @@
+name: Build WhatsApp PC by lander IPA (iOS v1.0.0 Pro — Desktop PC · Resoluciones · Lander Audio Hook)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-whatsapp-ipa:
+    name: Compilar WhatsAppPC-Lander.ipa (v1.0.0 Pro — Resoluciones PC + Lander Audio Hook + Rust libopus)
+    runs-on: macos-26-intel
+    steps:
+      - name: Checkout WhatsApp PC by lander
+        uses: actions/checkout@v4
+
+      - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-apple-ios
+          rustc --version
+          cargo --version
+
+      - name: Compilar libopus 1.5.2 Float32 nativo (Host test + iOS ARM64)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/opus-src /tmp/opus-host-lib /tmp/opus-ios-lib WhatsAppPC/RustLib
+          curl -fsSL https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz -o /tmp/opus-1.5.2.tar.gz || \
+            curl -fsSL https://github.com/xiph/opus/releases/download/v1.5.2/opus-1.5.2.tar.gz -o /tmp/opus-1.5.2.tar.gz
+          tar -xzf /tmp/opus-1.5.2.tar.gz -C /tmp/opus-src --strip-components=1
+
+          # 1) Host macOS static libopus (Float32) for cargo test
+          mkdir -p /tmp/opus-build-host && cd /tmp/opus-build-host
+          /tmp/opus-src/configure --disable-shared --enable-static --disable-doc --disable-extra-programs --disable-rtcd CFLAGS="-O3 -fPIC"
+          make -j"$(sysctl -n hw.ncpu)"
+          cp .libs/libopus.a /tmp/opus-host-lib/libopus.a
+
+          # 2) Cross-compile iOS ARM64 static libopus (Float32 >0 dBFS)
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          IOS_CC="$(xcrun --sdk iphoneos --find clang)"
+          mkdir -p /tmp/opus-build-ios && cd /tmp/opus-build-ios
+          /tmp/opus-src/configure \
+            --host=aarch64-apple-darwin \
+            --disable-shared --enable-static --disable-doc --disable-extra-programs --disable-rtcd \
+            CC="$IOS_CC" \
+            CFLAGS="-arch arm64 -isysroot $IOS_SDK -mios-version-min=17.0 -O3 -fPIC" \
+            LDFLAGS="-arch arm64 -isysroot $IOS_SDK -mios-version-min=17.0"
+          make -j"$(sysctl -n hw.ncpu)"
+          cp .libs/libopus.a /tmp/opus-ios-lib/libopus.a
+          cp .libs/libopus.a "$GITHUB_WORKSPACE/WhatsAppPC/RustLib/libopus.a"
+          lipo -info "$GITHUB_WORKSPACE/WhatsAppPC/RustLib/libopus.a"
+          ls -lh "$GITHUB_WORKSPACE/WhatsAppPC/RustLib/libopus.a"
+
+      - name: Compilar motor nativo Rust ARM64 (libdiscord_core_rs.a + libopus Float32)
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd rust-core
+          OPUS_LIB_DIR=/tmp/opus-host-lib cargo test -- --nocapture
+          OPUS_LIB_DIR=/tmp/opus-ios-lib cargo build --release --target aarch64-apple-ios
+          mkdir -p ../WhatsAppPC/RustLib
+          cp target/aarch64-apple-ios/release/libdiscord_core_rs.a ../WhatsAppPC/RustLib/libdiscord_core_rs.a
+          ls -lh ../WhatsAppPC/RustLib/libdiscord_core_rs.a ../WhatsAppPC/RustLib/libopus.a
+          test -s ../WhatsAppPC/RustLib/libdiscord_core_rs.a
+          test -s ../WhatsAppPC/RustLib/libopus.a
+
+      - name: Descargar XcodeGen 2.49.1 (precompilado)
+        run: |
+          rm -rf /tmp/xcodegen-bin && mkdir -p /tmp/xcodegen-bin
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o /tmp/xcodegen-bin/xcodegen.zip
+          unzip -q -o /tmp/xcodegen-bin/xcodegen.zip -d /tmp/xcodegen-bin
+          XCODEGEN_BIN="$(find /tmp/xcodegen-bin -name xcodegen -type f | head -n 1)"
+          chmod +x "$XCODEGEN_BIN"
+          echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
+
+      - name: Generar proyecto WhatsAppPC.xcodeproj (v1.0.0 Pro)
+        run: xcodegen generate
+
+      - name: Compilar aplicación iOS sin firma (.xcarchive)
+        run: |
+          xcodebuild archive \
+            -project WhatsAppPC.xcodeproj \
+            -scheme WhatsAppPC \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/WhatsAppPC.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Empaquetar archivo WhatsAppPC-Lander.ipa (v1.0.0 Pro)
+        run: |
+          mkdir -p build/Payload
+          cp -a build/WhatsAppPC.xcarchive/Products/Applications/WhatsAppPC.app build/Payload/
+          if [ ! -f build/Payload/WhatsAppPC.app/Hook/lander_hook.js ] && [ -d WhatsAppPC/Resources/Hook ]; then
+            mkdir -p build/Payload/WhatsAppPC.app/Hook
+            cp -a WhatsAppPC/Resources/Hook/. build/Payload/WhatsAppPC.app/Hook/
+          fi
+          ICON_SRC="WhatsAppPC/Assets.xcassets/AppIcon.appiconset"
+          cp -f "$ICON_SRC/AppIcon-60@2x.png" build/Payload/WhatsAppPC.app/AppIcon60x60@2x.png
+          cp -f "$ICON_SRC/AppIcon-60@3x.png" build/Payload/WhatsAppPC.app/AppIcon60x60@3x.png
+          cp -f "$ICON_SRC/AppIcon-76@2x.png" build/Payload/WhatsAppPC.app/AppIcon76x76@2x~ipad.png
+          test -s build/Payload/WhatsAppPC.app/AppIcon60x60@3x.png
+          test -s build/Payload/WhatsAppPC.app/Hook/lander_hook.js
+          cd build
+          zip -r -X WhatsAppPC-Lander.ipa Payload
+          ls -lh WhatsAppPC-Lander.ipa
+
+      - name: Publicar WhatsAppPC-Lander.ipa directo en GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IPA_SIZE="$(du -h build/WhatsAppPC-Lander.ipa | awk '{print $1}')"
+          RELEASE_NOTES="Descarga directa de WhatsAppPC-Lander.ipa (v1.0.0 Pro — WhatsApp Web Desktop PC en iPhone + Resoluciones PC + Lander Audio Hook adaptado + Optimizado anti-Jetsam iPhone 11: 1) WhatsApp Web Desktop real (Chrome 138 Windows 11, cero redirección móvil, soporte QR y descarga de archivos); 2) 7 Resoluciones PC + Zoom Manual 25%–150% + Safe Area con escalado sub-pixel sin recortes (Auto PC, 720p, Laptop 1366x768, 900p, 1080p, 1440p 2K, 4K UHD); 3) Lander Audio Hook v10.37 adaptado para notas de voz y llamadas de WhatsApp con protección de clonado de track, 9 VSTs, 18 Paneos, EQ Studio Pro, FastReverb, LoudMax, OverMode, Krystal, Voice x10, MP3 Player A/B con streaming nativo 100MB+, Auto-escucha 1:1 Real sin pitido y motor nativo Rust libopus 1.5.2 Float32; 4) Hook persistente anti-reinicio y optimizado para 4 GB RAM; tamaño: ${IPA_SIZE})."
+          if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload latest build/WhatsAppPC-Lander.ipa --clobber --repo "${{ github.repository }}"
+            gh release edit latest --title "WhatsApp PC by lander v1.0.0 Pro (Resoluciones PC · Lander Audio Hook · Anti-Reinicio)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+          else
+            gh release create latest build/WhatsAppPC-Lander.ipa \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "WhatsApp PC by lander v1.0.0 Pro (Resoluciones PC · Lander Audio Hook · Anti-Reinicio)" \
+              --notes "$RELEASE_NOTES"
+          fi
+
+      - name: Subir WhatsAppPC-Lander.ipa como Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhatsAppPC-Lander-IPA
+          path: build/WhatsAppPC-Lander.ipa
+          retention-days: 30

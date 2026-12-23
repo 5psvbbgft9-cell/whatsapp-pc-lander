@@ -1,0 +1,656 @@
+import SwiftUI
+import UIKit
+import WebKit
+import Combine
+
+@MainActor
+final class WhatsAppWebController: ObservableObject {
+    @Published var isLoading: Bool = true
+    @Published var loadError: String? = nil
+    @Published var currentZoom: Double = 0.72
+    @Published var effectiveWidth: Int = 1100
+    @Published var effectiveHeight: Int = 720
+    @Published var popupWebView: WKWebView? = nil
+    @Published var shareFileURL: URL? = nil
+
+    weak var containerView: WhatsAppContainerView?
+
+    static let whatsappWebURL = URL(string: "https://web.whatsapp.com/")!
+
+    var resolutionSummary: String {
+        let pct = Int(round(currentZoom * 100))
+        return "\(effectiveWidth)×\(effectiveHeight) · \(pct)%"
+    }
+
+    func applyViewport() {
+        let prefs = WhatsAppPreferences.shared
+        containerView?.syncViewport(
+            preset: prefs.resolutionPreset,
+            customZoom: prefs.customZoom,
+            respectSafeArea: prefs.respectSafeArea
+        )
+    }
+
+    func reload() {
+        guard let webView = containerView?.webView else { return }
+        loadError = nil
+        isLoading = true
+        var req = URLRequest(url: Self.whatsappWebURL)
+        req.cachePolicy = .useProtocolCachePolicy
+        webView.load(req)
+    }
+
+    func clearCacheKeepingSession() {
+        let types: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache
+        ]
+        WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
+            Task { @MainActor in
+                URLCache.shared.removeAllCachedResponses()
+                self?.reload()
+            }
+        }
+    }
+
+    func resetSessionAndReload() {
+        let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
+        WKWebsiteDataStore.default().removeData(ofTypes: allTypes, modifiedSince: .distantPast) { [weak self] in
+            Task { @MainActor in
+                URLCache.shared.removeAllCachedResponses()
+                self?.reload()
+            }
+        }
+    }
+
+    func pushVoiceX10Update() {
+        guard let webView = containerView?.webView else { return }
+        let json = WhatsAppPreferences.shared.voiceX10ConfigJSON
+        webView.evaluateJavaScript(
+            "if(typeof window.__landerUpdateVoiceX10==='function'){window.__landerUpdateVoiceX10(\(json));}",
+            completionHandler: nil
+        )
+    }
+
+    func evaluateHookJS(_ script: String, completion: (@MainActor (Any?) -> Void)? = nil) {
+        guard let webView = containerView?.webView else {
+            completion?(nil)
+            return
+        }
+        webView.evaluateJavaScript(script) { value, _ in
+            guard let completion else { return }
+            Task { @MainActor in
+                completion(value)
+            }
+        }
+    }
+
+    func forwardStealthHookMessage(_ jsonPayload: String, completion: (@MainActor () -> Void)? = nil) {
+        guard let webView = containerView?.webView else {
+            completion?()
+            return
+        }
+        webView.callAsyncJavaScript(
+            "if(window.__landerHookBridge && typeof window.__landerHookBridge.onStealthMessage==='function'){window.__landerHookBridge.onStealthMessage(rawJson);}",
+            arguments: ["rawJson": jsonPayload],
+            in: nil,
+            in: .page
+        ) { _ in
+            guard let completion else { return }
+            Task { @MainActor in
+                completion()
+            }
+        }
+    }
+
+    func pushNativeAudioPCM(slot: Int, base64: String, sampleRate: Int, channels: Int) {
+        guard let webView = containerView?.webView else { return }
+        webView.callAsyncJavaScript(
+            "if(typeof window.__landerPushNativeAudioPCM==='function'){window.__landerPushNativeAudioPCM(slot,b64,sr,ch);}",
+            arguments: ["slot": slot, "b64": base64, "sr": sampleRate, "ch": channels],
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
+    }
+
+    func dismissPopup() {
+        popupWebView?.stopLoading()
+        popupWebView = nil
+    }
+}
+
+/// Exact sub-pixel constant physical surface container:
+/// Scales WhatsApp Web cleanly to any desktop resolution (Auto PC, 720p, Laptop, 900p, 1080p, 1440p, 4K, or Custom Zoom)
+/// with ZERO top-bar clipping and ZERO bottom cut-off in both Portrait & Landscape.
+final class WhatsAppContainerView: UIView {
+    let webView: WKWebView
+    weak var controller: WhatsAppWebController?
+
+    private var preset: WhatsAppResolutionPreset = .auto
+    private var customZoom: Double = 0.72
+    private var respectSafeArea: Bool = true
+    private var lastLayoutKey: String = ""
+
+    init(webView: WKWebView) {
+        self.webView = webView
+        super.init(frame: .zero)
+        backgroundColor = UIColor(red: 11/255, green: 20/255, blue: 26/255, alpha: 1)
+        clipsToBounds = true
+        webView.translatesAutoresizingMaskIntoConstraints = true
+        webView.autoresizingMask = []
+        addSubview(webView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func syncViewport(preset: WhatsAppResolutionPreset, customZoom: Double, respectSafeArea: Bool) {
+        self.preset = preset
+        self.customZoom = min(max(customZoom, 0.25), 1.50)
+        self.respectSafeArea = respectSafeArea
+        applyDesktopSurfaceLayout(force: true)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        applyDesktopSurfaceLayout(force: false)
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        applyDesktopSurfaceLayout(force: true)
+    }
+
+    private func applyDesktopSurfaceLayout(force: Bool) {
+        guard bounds.width > 40, bounds.height > 40 else { return }
+
+        let insets = respectSafeArea ? safeAreaInsets : .zero
+        let isLandscape = bounds.width > bounds.height
+        let leftInset = isLandscape ? insets.left : 0
+        let rightInset = isLandscape ? insets.right : 0
+        let topInset = insets.top
+        let bottomInset = isLandscape ? 0 : min(insets.bottom, 12)
+
+        let physW = max(120, bounds.width - leftInset - rightInset)
+        let physH = max(120, bounds.height - topInset - bottomInset)
+
+        let scale: CGFloat
+        if let targetW = preset.targetWidth {
+            scale = max(0.10, min(1.50, physW / targetW))
+        } else if preset == .custom {
+            scale = CGFloat(min(max(customZoom, 0.25), 1.50))
+        } else {
+            // Auto PC: smart 2-column WhatsApp Desktop width (1100 portrait, 1280 landscape)
+            let autoW: CGFloat = isLandscape ? 1280 : 1080
+            scale = max(0.32, min(1.0, physW / autoW))
+        }
+
+        // Exact sub-pixel logical dimensions so scaled surface fills physW × physH with zero gap/clipping
+        let logicalW = physW / scale
+        let logicalH = physH / scale
+        let key = "\(Int(round(physW)))x\(Int(round(physH)))_\(String(format: "%.4f", scale))_\(Int(topInset))_\(Int(leftInset))"
+        guard force || key != lastLayoutKey else { return }
+        lastLayoutKey = key
+
+        let centerPt = CGPoint(x: leftInset + physW * 0.5, y: topInset + physH * 0.5)
+        webView.transform = .identity
+        webView.bounds = CGRect(x: 0, y: 0, width: logicalW, height: logicalH)
+        webView.center = centerPt
+        webView.transform = CGAffineTransform(scaleX: scale, y: scale)
+
+        let effW = Int(round(logicalW))
+        let effH = Int(round(logicalH))
+        let z = Double(scale)
+        Task { @MainActor [weak self] in
+            guard let ctrl = self?.controller else { return }
+            if abs(ctrl.currentZoom - z) > 0.002 { ctrl.currentZoom = z }
+            if ctrl.effectiveWidth != effW { ctrl.effectiveWidth = effW }
+            if ctrl.effectiveHeight != effH { ctrl.effectiveHeight = effH }
+        }
+    }
+}
+
+struct WhatsAppWebView: UIViewRepresentable {
+    @ObservedObject var controller: WhatsAppWebController
+    let resolutionPreset: WhatsAppResolutionPreset
+    let customZoom: Double
+    let respectSafeArea: Bool
+    let hookEnabled: Bool
+
+    private static let mainProcessPool = WKProcessPool()
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(controller: controller)
+    }
+
+    func makeUIView(context: Context) -> WhatsAppContainerView {
+        let config = WKWebViewConfiguration()
+        config.processPool = Self.mainProcessPool
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.preferences.isFraudulentWebsiteWarningEnabled = false
+
+        let ucc = WKUserContentController()
+        let msgProxy = WeakScriptProxy(delegate: context.coordinator)
+        let replyProxy = WeakReplyScriptProxy(delegate: context.coordinator)
+        ucc.add(msgProxy, name: WhatsAppIdentityScripts.nativeBridgeHandlerName)
+        ucc.addScriptMessageHandler(replyProxy, contentWorld: .page, name: WhatsAppIdentityScripts.nativeAudioPullHandlerName)
+        ucc.addScriptMessageHandler(replyProxy, contentWorld: .page, name: WhatsAppIdentityScripts.opusTxHandlerName)
+
+        let idScript = WKUserScript(
+            source: WhatsAppIdentityScripts.identityBootstrapScript(
+                voiceX10ConfigJSON: WhatsAppPreferences.shared.voiceX10ConfigJSON
+            ),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        ucc.addUserScript(idScript)
+
+        if hookEnabled, let hookScript = WhatsAppIdentityScripts.hookEngineUserScript() {
+            ucc.addUserScript(hookScript)
+        }
+        config.userContentController = ucc
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = WhatsAppIdentityScripts.desktopUserAgent
+        webView.isOpaque = true
+        webView.backgroundColor = UIColor(red: 11/255, green: 20/255, blue: 26/255, alpha: 1)
+        webView.scrollView.backgroundColor = UIColor(red: 11/255, green: 20/255, blue: 26/255, alpha: 1)
+        webView.scrollView.bounces = false
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.allowsBackForwardNavigationGestures = false
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+
+        let container = WhatsAppContainerView(webView: webView)
+        container.controller = controller
+        controller.containerView = container
+        context.coordinator.mainWebView = webView
+        context.coordinator.installLifecycleObservers()
+
+        container.syncViewport(
+            preset: resolutionPreset,
+            customZoom: customZoom,
+            respectSafeArea: respectSafeArea
+        )
+
+        var req = URLRequest(url: WhatsAppWebController.whatsappWebURL)
+        req.cachePolicy = .useProtocolCachePolicy
+        webView.load(req)
+
+        return container
+    }
+
+    func updateUIView(_ uiView: WhatsAppContainerView, context: Context) {
+        uiView.controller = controller
+        uiView.syncViewport(
+            preset: resolutionPreset,
+            customZoom: customZoom,
+            respectSafeArea: respectSafeArea
+        )
+    }
+
+    static func dismantleUIView(_ uiView: WhatsAppContainerView, coordinator: Coordinator) {
+        coordinator.teardown()
+        DiscordNativeAudioStreamer.shared.stopAll()
+        let ucc = uiView.webView.configuration.userContentController
+        ucc.removeScriptMessageHandler(forName: WhatsAppIdentityScripts.nativeBridgeHandlerName)
+        ucc.removeScriptMessageHandler(forName: WhatsAppIdentityScripts.nativeAudioPullHandlerName, contentWorld: .page)
+        ucc.removeScriptMessageHandler(forName: WhatsAppIdentityScripts.opusTxHandlerName, contentWorld: .page)
+        ucc.removeAllUserScripts()
+        uiView.webView.navigationDelegate = nil
+        uiView.webView.uiDelegate = nil
+        uiView.webView.stopLoading()
+    }
+
+    private final class WeakScriptProxy: NSObject, WKScriptMessageHandler {
+        weak var delegate: WKScriptMessageHandler?
+        init(delegate: WKScriptMessageHandler) { self.delegate = delegate }
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            delegate?.userContentController(userContentController, didReceive: message)
+        }
+    }
+
+    private final class WeakReplyScriptProxy: NSObject, WKScriptMessageHandlerWithReply {
+        weak var delegate: WKScriptMessageHandlerWithReply?
+        init(delegate: WKScriptMessageHandlerWithReply) { self.delegate = delegate }
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage,
+            replyHandler: @escaping (Any?, String?) -> Void
+        ) {
+            if let delegate {
+                delegate.userContentController(userContentController, didReceive: message, replyHandler: replyHandler)
+            } else {
+                replyHandler(["ok": false], nil)
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKDownloadDelegate {
+        let controller: WhatsAppWebController
+        weak var mainWebView: WKWebView?
+        private var memoryObserver: NSObjectProtocol?
+        private var foregroundObserver: NSObjectProtocol?
+        private var crashRecoveryTask: Task<Void, Never>?
+        private var pendingForegroundReload: Bool = false
+        private var activeDownloads: [ObjectIdentifier: (WKDownload, URL)] = [:]
+
+        init(controller: WhatsAppWebController) {
+            self.controller = controller
+            super.init()
+        }
+
+        func installLifecycleObservers() {
+            memoryObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                URLCache.shared.removeAllCachedResponses()
+            }
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.pendingForegroundReload, let wv = self.mainWebView else { return }
+                    self.pendingForegroundReload = false
+                    var req = URLRequest(url: WhatsAppWebController.whatsappWebURL)
+                    req.cachePolicy = .useProtocolCachePolicy
+                    wv.load(req)
+                }
+            }
+        }
+
+        func teardown() {
+            crashRecoveryTask?.cancel()
+            crashRecoveryTask = nil
+            if let obs = memoryObserver {
+                NotificationCenter.default.removeObserver(obs)
+                memoryObserver = nil
+            }
+            if let obs = foregroundObserver {
+                NotificationCenter.default.removeObserver(obs)
+                foregroundObserver = nil
+            }
+        }
+
+        // MARK: WKNavigationDelegate
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            preferences: WKWebpagePreferences,
+            decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+        ) {
+            preferences.preferredContentMode = .desktop
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.allow, preferences)
+                return
+            }
+            let host = (url.host ?? "").lowercased()
+            let abs = url.absoluteString.lowercased()
+
+            // Prevent WhatsApp from redirecting web.whatsapp.com to the mobile landing page
+            if webView === mainWebView && (host == "www.whatsapp.com" || host == "whatsapp.com") && navigationAction.targetFrame?.isMainFrame == true {
+                decisionHandler(.cancel, preferences)
+                var req = URLRequest(url: WhatsAppWebController.whatsappWebURL)
+                req.cachePolicy = .useProtocolCachePolicy
+                webView.load(req)
+                return
+            }
+
+            if navigationAction.shouldPerformDownload || abs.hasPrefix("blob:") && navigationAction.navigationType == .linkActivated {
+                decisionHandler(.download, preferences)
+                return
+            }
+
+            decisionHandler(.allow, preferences)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard webView === mainWebView else { return }
+            controller.loadError = nil
+            controller.isLoading = false
+            controller.applyViewport()
+            controller.pushVoiceX10Update()
+            WhatsAppVoiceModule.shared.configureSession(route: WhatsAppPreferences.shared.audioRoute)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            handleLoadError(webView: webView, error: error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            handleLoadError(webView: webView, error: error)
+        }
+
+        private func handleLoadError(webView: WKWebView, error: Error) {
+            guard webView === mainWebView else { return }
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return
+            }
+            controller.isLoading = false
+            controller.loadError = error.localizedDescription
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard webView === mainWebView else {
+                if webView === controller.popupWebView {
+                    controller.dismissPopup()
+                }
+                return
+            }
+            DiscordNativeAudioStreamer.shared.stopAll()
+            URLCache.shared.removeAllCachedResponses()
+
+            if UIApplication.shared.applicationState != .active {
+                pendingForegroundReload = true
+                return
+            }
+            controller.isLoading = true
+            crashRecoveryTask?.cancel()
+            crashRecoveryTask = Task { @MainActor [weak self, weak webView] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, let self, let wv = webView, wv === self.mainWebView else { return }
+                var req = URLRequest(url: WhatsAppWebController.whatsappWebURL)
+                req.cachePolicy = .useProtocolCachePolicy
+                wv.load(req)
+            }
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        // MARK: WKDownloadDelegate
+
+        func download(
+            _ download: WKDownload,
+            decideDestinationUsing response: URLResponse,
+            suggestedFilename: String,
+            completionHandler: @escaping (URL?) -> Void
+        ) {
+            let safeName = suggestedFilename.isEmpty ? "whatsapp_media" : suggestedFilename
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)_\(safeName)")
+            activeDownloads[ObjectIdentifier(download)] = (download, dest)
+            completionHandler(dest)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            let key = ObjectIdentifier(download)
+            if let (_, url) = activeDownloads.removeValue(forKey: key) {
+                controller.shareFileURL = url
+            }
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+        }
+
+        // MARK: WKUIDelegate
+
+        func webView(
+            _ webView: WKWebView,
+            requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+            initiatedByFrame frame: WKFrameInfo,
+            type: WKMediaCaptureType,
+            decisionHandler: @escaping (WKPermissionDecision) -> Void
+        ) {
+            let host = origin.host.lowercased()
+            if host == "web.whatsapp.com" || host == "whatsapp.com" || host.hasSuffix(".whatsapp.com") {
+                WhatsAppVoiceModule.shared.configureSession(route: WhatsAppPreferences.shared.audioRoute)
+                decisionHandler(.grant)
+            } else {
+                decisionHandler(.prompt)
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil {
+                let popup = WKWebView(frame: .zero, configuration: configuration)
+                popup.customUserAgent = WhatsAppIdentityScripts.desktopUserAgent
+                popup.navigationDelegate = self
+                popup.uiDelegate = self
+                if let url = navigationAction.request.url {
+                    popup.load(URLRequest(url: url))
+                }
+                controller.popupWebView = popup
+                return popup
+            }
+            return nil
+        }
+
+        func webViewDidClose(_ webView: WKWebView) {
+            if webView === controller.popupWebView {
+                controller.dismissPopup()
+            }
+        }
+
+        // MARK: WKScriptMessageHandler
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == WhatsAppIdentityScripts.nativeBridgeHandlerName,
+                  let body = message.body as? [String: Any],
+                  let type = body["type"] as? String else { return }
+
+            switch type {
+            case "audioCaptureStart":
+                WhatsAppVoiceModule.shared.configureSession(route: WhatsAppPreferences.shared.audioRoute)
+            case "nativeAudioStop":
+                let slot = (body["slot"] as? NSNumber)?.intValue ?? 1
+                DiscordNativeAudioStreamer.shared.stopStreaming(slot: slot)
+            default:
+                break
+            }
+        }
+
+        // MARK: WKScriptMessageHandlerWithReply
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage,
+            replyHandler: @escaping (Any?, String?) -> Void
+        ) {
+            guard let body = message.body as? [String: Any] else {
+                replyHandler(["ok": false], nil)
+                return
+            }
+
+            if message.name == WhatsAppIdentityScripts.nativeAudioPullHandlerName {
+                let op = (body["op"] as? String) ?? "pull"
+                let slot = (body["slot"] as? NSNumber)?.intValue ?? 1
+                switch op {
+                case "begin":
+                    let ok = DiscordNativeAudioStreamer.shared.beginPullSession(slot: slot)
+                    replyHandler(["ok": ok, "slot": slot], nil)
+                case "stop":
+                    DiscordNativeAudioStreamer.shared.stopStreaming(slot: slot)
+                    replyHandler(["ok": true, "slot": slot], nil)
+                case "rawFile":
+                    DiscordNativeAudioStreamer.shared.readRawFileBase64(slot: slot) { payload in
+                        DispatchQueue.main.async {
+                            replyHandler(payload, nil)
+                        }
+                    }
+                default:
+                    DiscordNativeAudioStreamer.shared.pullNextChunk(slot: slot) { payload in
+                        DispatchQueue.main.async {
+                            replyHandler(payload, nil)
+                        }
+                    }
+                }
+                return
+            }
+
+            if message.name == WhatsAppIdentityScripts.opusTxHandlerName {
+                let op = (body["op"] as? String) ?? "encode"
+                let br = Int32((body["bitrate"] as? NSNumber)?.intValue ?? 510_000)
+                switch op {
+                case "init":
+                    let ok = WhatsAppRustBridge.shared.initShakazOpus(bitrateBps: br)
+                    replyHandler(["ok": ok, "bitrate": Int(br)], nil)
+                case "stats":
+                    let js = WhatsAppRustBridge.shared.shakazOpusStatsJSON()
+                    replyHandler(["ok": true, "stats": js], nil)
+                default:
+                    guard let pcmB64 = body["pcm"] as? String, !pcmB64.isEmpty else {
+                        replyHandler(["ok": false], nil)
+                        return
+                    }
+                    let gain = (body["gain"] as? NSNumber)?.floatValue ?? 1.0
+                    let wantLoopback = (body["loopback"] as? NSNumber)?.boolValue ?? false
+                    WhatsAppRustBridge.shared.encodeShakazOpusFrameAsync(
+                        pcmBase64: pcmB64,
+                        txGain: gain,
+                        bitrateBps: br,
+                        wantLoopbackPCM: wantLoopback
+                    ) { payload in
+                        DispatchQueue.main.async {
+                            replyHandler(payload, nil)
+                        }
+                    }
+                }
+                return
+            }
+
+            replyHandler(["ok": false], nil)
+        }
+    }
+}
+
+struct PopupWebViewSheet: UIViewRepresentable {
+    let webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView { webView }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+struct ShareFileSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
