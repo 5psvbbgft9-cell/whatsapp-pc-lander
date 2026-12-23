@@ -4,17 +4,30 @@ import WebKit
 enum WhatsAppIdentityScripts {
     /// Clean Windows 11 Desktop Chrome 138 UA so web.whatsapp.com serves the 100% genuine Desktop Web app
     /// (QR link + Link with phone number + 2-column Desktop chats + voice notes/calls).
-    static let desktopUserAgent: String =
+    static let safariMacUserAgent: String =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+
+    static let chromeWinUserAgent: String =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.7204.243 Safari/537.36"
+
+    static func userAgent(for profile: WhatsAppBrowserProfile) -> String {
+        switch profile {
+        case .safariMac: return safariMacUserAgent
+        case .chromeWin: return chromeWinUserAgent
+        }
+    }
 
     static let nativeBridgeHandlerName: String = "whatsappNative"
     static let nativeAudioPullHandlerName: String = "landerAudioPull"
     static let opusTxHandlerName: String = "landerOpusTx"
 
     static func identityBootstrapScript(
+        browserProfile: WhatsAppBrowserProfile,
         voiceX10ConfigJSON: String,
         audioRouteConfigJSON: String
     ) -> String {
+        let isSafariMac = (browserProfile == .safariMac)
+        return
         """
         (function () {
             "use strict";
@@ -30,7 +43,8 @@ enum WhatsAppIdentityScripts {
                 } catch (_) {}
             }
 
-            // 1) Windows 11 Chrome 138 Desktop identity spoofing (prevents mobile download redirect)
+            // 1) Authentic Desktop Identity (macOS Safari 18.3 WebKit by default — zero Chrome-API mismatch!)
+            const IS_SAFARI_MAC = \(isSafariMac ? "true" : "false");
             try {
                 const defineConst = (obj, prop, val) => {
                     try {
@@ -40,48 +54,70 @@ enum WhatsAppIdentityScripts {
                         });
                     } catch (_) {}
                 };
-                defineConst(navigator, "platform", "Win32");
-                defineConst(navigator, "vendor", "Google Inc.");
-                defineConst(navigator, "maxTouchPoints", 0);
-                defineConst(navigator, "hardwareConcurrency", Math.max(4, navigator.hardwareConcurrency || 6));
-                defineConst(navigator, "deviceMemory", 8);
+                if (IS_SAFARI_MAC) {
+                    defineConst(navigator, "platform", "MacIntel");
+                    defineConst(navigator, "vendor", "Apple Computer, Inc.");
+                    defineConst(navigator, "maxTouchPoints", 0);
+                } else {
+                    defineConst(navigator, "platform", "Win32");
+                    defineConst(navigator, "vendor", "Google Inc.");
+                    defineConst(navigator, "maxTouchPoints", 0);
+                    defineConst(navigator, "hardwareConcurrency", Math.max(4, navigator.hardwareConcurrency || 6));
+                    defineConst(navigator, "deviceMemory", 8);
+                    if (!navigator.userAgentData) {
+                        const brands = [
+                            { brand: "Chromium", version: "138" },
+                            { brand: "Google Chrome", version: "138" },
+                            { brand: "Not)A;Brand", version: "99" }
+                        ];
+                        const uaData = {
+                            brands: brands,
+                            mobile: false,
+                            platform: "Windows",
+                            getHighEntropyValues: function () {
+                                return Promise.resolve({
+                                    architecture: "x86",
+                                    bitness: "64",
+                                    brands: brands,
+                                    fullVersionList: [
+                                        { brand: "Chromium", version: "138.0.7204.243" },
+                                        { brand: "Google Chrome", version: "138.0.7204.243" },
+                                        { brand: "Not)A;Brand", version: "99.0.0.0" }
+                                    ],
+                                    mobile: false,
+                                    model: "",
+                                    platform: "Windows",
+                                    platformVersion: "15.0.0",
+                                    uaFullVersion: "138.0.7204.243"
+                                });
+                            },
+                            toJSON: function () {
+                                return { brands: brands, mobile: false, platform: "Windows" };
+                            }
+                        };
+                        defineConst(navigator, "userAgentData", uaData);
+                    }
+                    if (!window.chrome) {
+                        window.chrome = { runtime: {}, app: { isInstalled: false } };
+                    }
+                }
+            } catch (_) {}
 
-                if (!navigator.userAgentData) {
-                    const brands = [
-                        { brand: "Chromium", version: "138" },
-                        { brand: "Google Chrome", version: "138" },
-                        { brand: "Not)A;Brand", version: "99" }
-                    ];
-                    const uaData = {
-                        brands: brands,
-                        mobile: false,
-                        platform: "Windows",
-                        getHighEntropyValues: function () {
-                            return Promise.resolve({
-                                architecture: "x86",
-                                bitness: "64",
-                                brands: brands,
-                                fullVersionList: [
-                                    { brand: "Chromium", version: "138.0.7204.243" },
-                                    { brand: "Google Chrome", version: "138.0.7204.243" },
-                                    { brand: "Not)A;Brand", version: "99.0.0.0" }
-                                ],
-                                mobile: false,
-                                model: "",
-                                platform: "Windows",
-                                platformVersion: "15.0.0",
-                                uaFullVersion: "138.0.7204.243"
-                            });
-                        },
-                        toJSON: function () {
-                            return { brands: brands, mobile: false, platform: "Windows" };
-                        }
-                    };
-                    defineConst(navigator, "userAgentData", uaData);
-                }
-                if (!window.chrome) {
-                    window.chrome = { runtime: {}, app: { isInstalled: false } };
-                }
+            // 1.5) Lightweight JS error diagnostic reporter (max 12 events -> Control Center)
+            try {
+                let diagSent = 0;
+                const reportDiag = function (tag, msg) {
+                    if (diagSent >= 12) return;
+                    diagSent++;
+                    postNative({ type: "diagLog", msg: "[" + tag + "] " + String(msg || "").slice(0, 180) });
+                };
+                window.addEventListener("error", function (ev) {
+                    reportDiag("ERR", (ev && ev.message) || "script error");
+                });
+                window.addEventListener("unhandledrejection", function (ev) {
+                    const r = ev && ev.reason;
+                    reportDiag("REJ", (r && (r.message || String(r))) || "promise rejected");
+                });
             } catch (_) {}
 
             // 2) Voice x10 shared state (synchronized live with Lander Audio Hook)
@@ -438,7 +474,7 @@ enum WhatsAppIdentityScripts {
                     dv.setUint16(22, 1, true); dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true);
                     dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
                     ws(36, "data"); dv.setUint32(40, dataSz, true);
-                    for (let i = 0; i < n; i += 64) dv.setInt16(44 + i * 2, 1, true);
+                    for (let i = 0; i < n; i++) dv.setInt16(44 + i * 2, Math.round(16 * Math.sin(2 * Math.PI * 20 * i / sr)), true);
                     return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
                 }
                 function armWebKitKeepAlive() {

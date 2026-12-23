@@ -12,6 +12,7 @@ final class WhatsAppWebController: ObservableObject {
     @Published var effectiveHeight: Int = 720
     @Published var popupWebView: WKWebView? = nil
     @Published var shareFileURL: URL? = nil
+    @Published var diagLogs: [String] = []
 
     weak var containerView: WhatsAppContainerView?
 
@@ -230,6 +231,7 @@ struct WhatsAppWebView: UIViewRepresentable {
     let customZoom: Double
     let respectSafeArea: Bool
     let hookEnabled: Bool
+    let browserProfile: WhatsAppBrowserProfile
 
     private static let mainProcessPool = WKProcessPool()
 
@@ -257,6 +259,7 @@ struct WhatsAppWebView: UIViewRepresentable {
 
         let idScript = WKUserScript(
             source: WhatsAppIdentityScripts.identityBootstrapScript(
+                browserProfile: browserProfile,
                 voiceX10ConfigJSON: WhatsAppPreferences.shared.voiceX10ConfigJSON,
                 audioRouteConfigJSON: WhatsAppPreferences.shared.audioRouteConfigJSON(
                     bluetoothConnected: WhatsAppVoiceModule.shared.isBluetoothConnected
@@ -273,7 +276,7 @@ struct WhatsAppWebView: UIViewRepresentable {
         config.userContentController = ucc
 
         let webView = WKWebView(frame: .zero, configuration: config)
-        webView.customUserAgent = WhatsAppIdentityScripts.desktopUserAgent
+        webView.customUserAgent = WhatsAppIdentityScripts.userAgent(for: browserProfile)
         webView.isOpaque = true
         webView.backgroundColor = UIColor(red: 11/255, green: 20/255, blue: 26/255, alpha: 1)
         webView.scrollView.backgroundColor = UIColor(red: 11/255, green: 20/255, blue: 26/255, alpha: 1)
@@ -612,7 +615,7 @@ struct WhatsAppWebView: UIViewRepresentable {
         ) -> WKWebView? {
             if navigationAction.targetFrame == nil {
                 let popup = WKWebView(frame: .zero, configuration: configuration)
-                popup.customUserAgent = WhatsAppIdentityScripts.desktopUserAgent
+                popup.customUserAgent = WhatsAppIdentityScripts.userAgent(for: WhatsAppPreferences.shared.browserProfile)
                 popup.navigationDelegate = self
                 popup.uiDelegate = self
                 if let url = navigationAction.request.url {
@@ -642,6 +645,13 @@ struct WhatsAppWebView: UIViewRepresentable {
                 WhatsAppVoiceModule.shared.configureSession(route: WhatsAppPreferences.shared.audioRoute)
             case "armKeepAlive":
                 WhatsAppVoiceModule.shared.armBackgroundKeepAlive()
+            case "diagLog":
+                if let msg = body["msg"] as? String, !msg.isEmpty {
+                    if controller.diagLogs.count >= 12 {
+                        controller.diagLogs.removeFirst()
+                    }
+                    controller.diagLogs.append(msg)
+                }
             case "startNativeMic":
                 WhatsAppVoiceModule.shared.startNativeMicCapture()
             case "stopNativeMic":

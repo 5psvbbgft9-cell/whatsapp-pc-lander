@@ -1,4 +1,4 @@
-name: Build WhatsApp PC by lander IPA (iOS v1.0.2 Pro — Desktop PC · Resoluciones · Lander Audio Hook)
+name: Build WhatsApp PC by lander IPA (iOS v1.0.3 Pro — Desktop PC · Resoluciones · Lander Audio Hook)
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-whatsapp-ipa:
-    name: Compilar WhatsAppPC-Lander.ipa (v1.0.2 Pro — Resoluciones PC + Lander Audio Hook + Rust libopus)
+    name: Compilar WhatsAppPC-Lander.ipa (v1.0.3 Pro — Resoluciones PC + Lander Audio Hook + Rust libopus)
     runs-on: macos-26-intel
     steps:
       - name: Checkout WhatsApp PC by lander
@@ -80,7 +80,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto WhatsAppPC.xcodeproj (v1.0.2 Pro)
+      - name: Generar proyecto WhatsAppPC.xcodeproj (v1.0.3 Pro)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -96,7 +96,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo WhatsAppPC-Lander.ipa (v1.0.2 Pro)
+      - name: Empaquetar archivo WhatsAppPC-Lander.ipa (v1.0.3 Pro)
         run: |
           mkdir -p build/Payload
           cp -a build/WhatsAppPC.xcarchive/Products/Applications/WhatsAppPC.app build/Payload/
@@ -119,15 +119,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/WhatsAppPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de WhatsAppPC-Lander.ipa (v1.0.2 Pro — WhatsApp Web Desktop PC en iPhone + Resoluciones PC + Lander Audio Hook adaptado + Optimizado anti-Jetsam iPhone 11: 1) WhatsApp Web Desktop real (Chrome 138 Windows 11, cero redirección móvil, soporte QR y descarga de archivos); 2) 7 Resoluciones PC + Zoom Manual 25%–150% + Safe Area con escalado sub-pixel sin recortes (Auto PC, 720p, Laptop 1366x768, 900p, 1080p, 1440p 2K, 4K UHD); 3) Lander Audio Hook v10.37 adaptado para notas de voz y llamadas de WhatsApp con protección de clonado de track, 9 VSTs, 18 Paneos, EQ Studio Pro, FastReverb, LoudMax, OverMode, Krystal, Voice x10, MP3 Player A/B con streaming nativo 100MB+, Auto-escucha 1:1 Real sin pitido y motor nativo Rust libopus 1.5.2 Float32; 4) Bluetooth A2DP Split nativo (Audífonos BT Estéreo 48 kHz + Micrófono interno del iPhone vía AVAudioEngine, igual que Discord PC); 5) Keep-Alive nativo en segundo plano + Visibility Spoof para vincular con código de 8 dígitos en el mismo iPhone sin quedarse cargando en WA Business; 6) Hook persistente anti-reinicio y optimizado para 4 GB RAM; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de WhatsAppPC-Lander.ipa (v1.0.3 Pro — WhatsApp Web Desktop PC en iPhone + Resoluciones PC + Lander Audio Hook adaptado + Optimizado anti-Jetsam iPhone 11: 1) WhatsApp Web Desktop real con perfil nativo Safari macOS 18.3 (cero bloqueos de IndexedDB/Chrome en WebKit al cargar chats, con opción Chrome Win); 2) 7 Resoluciones PC + Zoom Manual 25%–150% + Safe Area con escalado sub-pixel sin recortes (Auto PC, 720p, Laptop 1366x768, 900p, 1080p, 1440p 2K, 4K UHD); 3) Lander Audio Hook v10.37 adaptado para notas de voz y llamadas de WhatsApp con protección de clonado de track, 9 VSTs, 18 Paneos, EQ Studio Pro, FastReverb, LoudMax, OverMode, Krystal, Voice x10, MP3 Player A/B con streaming nativo 100MB+, Auto-escucha 1:1 Real sin pitido y motor nativo Rust libopus 1.5.2 Float32; 4) Bluetooth A2DP Split nativo (Audífonos BT Estéreo 48 kHz + Micrófono interno del iPhone vía AVAudioEngine, igual que Discord PC); 5) Keep-Alive nativo en segundo plano + Visibility Spoof para vincular con código de 8 dígitos en el mismo iPhone sin quedarse cargando en WA Business; 6) Hook persistente anti-reinicio y optimizado para 4 GB RAM; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/WhatsAppPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "WhatsApp PC by lander v1.0.2 Pro (Resoluciones PC · Lander Audio Hook · Anti-Reinicio)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "WhatsApp PC by lander v1.0.3 Pro (Resoluciones PC · Lander Audio Hook · Anti-Reinicio)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/WhatsAppPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "WhatsApp PC by lander v1.0.2 Pro (Resoluciones PC · Lander Audio Hook · Anti-Reinicio)" \
+              --title "WhatsApp PC by lander v1.0.3 Pro (Resoluciones PC · Lander Audio Hook · Anti-Reinicio)" \
               --notes "$RELEASE_NOTES"
           fi
 

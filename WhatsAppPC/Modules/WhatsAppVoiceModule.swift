@@ -43,6 +43,13 @@ final class WhatsAppVoiceModule: ObservableObject {
         installObservers()
     }
 
+    func preparePlaybackIdleSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true, options: [])
+        refreshRouteState(notifyIfChanged: false)
+    }
+
     func refreshPermission() {
         micGranted = (AVAudioSession.sharedInstance().recordPermission == .granted)
     }
@@ -487,11 +494,14 @@ final class WhatsAppVoiceModule: ObservableObject {
         appendLE16(16) // bitsPerSample
         d.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
         appendLE32(dataSize)
-        // Fill with inaudible ±1 LSB alternation (-90 dBFS) so CoreAudio keeps rendering
+        // Fill with ultra-quiet -66 dBFS 20 Hz sub-audible sine (amp = 16/32768) so CoreAudio / RunningBoard
+        // NEVER drops the audio session as digital silence while remaining completely inaudible to humans.
         var samples = [UInt8](repeating: 0, count: Int(dataSize))
-        for i in stride(from: 0, to: numSamples, by: 64) {
-            samples[i * 2] = 0x01
-            samples[i * 2 + 1] = 0x00
+        for i in 0..<numSamples {
+            let s = Int16(round(16.0 * sin(2.0 * Double.pi * 20.0 * Double(i) / Double(sampleRate))))
+            let u = UInt16(bitPattern: s)
+            samples[i * 2] = UInt8(truncatingIfNeeded: u & 0x00FF)
+            samples[i * 2 + 1] = UInt8(truncatingIfNeeded: u &>> 8)
         }
         d.append(contentsOf: samples)
         return d
@@ -508,13 +518,11 @@ final class WhatsAppVoiceModule: ObservableObject {
                 silentKeepAlivePlayer = player
             }
         }
-        if !nativeMicActive && WhatsAppPreferences.shared.audioInputRoute != .bluetoothHFP {
+        // Use true .playback + .mixWithOthers when mic isn't actively recording so iOS RunningBoard
+        // honors UIBackgroundModes:audio reliably without suspending WKWebView during WA Business pairing!
+        if !nativeMicActive {
             let session = AVAudioSession.sharedInstance()
-            let hasExt = hasExternalAudioRoute(session: session) || hasBluetoothAvailable(session: session)
-            let opts: AVAudioSession.CategoryOptions = hasExt
-                ? [.allowBluetoothA2DP, .mixWithOthers]
-                : [.allowBluetoothA2DP, .mixWithOthers, .defaultToSpeaker]
-            try? session.setCategory(.playAndRecord, mode: .default, options: opts)
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try? session.setActive(true, options: [])
         }
         if let player = silentKeepAlivePlayer, !player.isPlaying {

@@ -60,6 +60,20 @@ enum WhatsAppResolutionPreset: String, CaseIterable, Identifiable {
     }
 }
 
+enum WhatsAppBrowserProfile: String, CaseIterable, Identifiable {
+    case safariMac = "safariMac"
+    case chromeWin = "chromeWin"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .safariMac: return "Safari macOS"
+        case .chromeWin: return "Chrome Win"
+        }
+    }
+}
+
 enum WhatsAppAudioInputRoute: String, CaseIterable, Identifiable {
     case builtInMic = "builtInMic"
     case bluetoothHFP = "bluetoothHFP"
@@ -114,6 +128,7 @@ final class WhatsAppPreferences: ObservableObject {
         static let audioInputRoute = "wapc.audioInputRoute"
         static let keepScreenAwake = "wapc.keepScreenAwake"
         static let backgroundKeepAlive = "wapc.backgroundKeepAlive"
+        static let browserProfile = "wapc.browserProfile"
     }
 
     @Published var resolutionPreset: WhatsAppResolutionPreset {
@@ -231,6 +246,12 @@ final class WhatsAppPreferences: ObservableObject {
         }
     }
 
+    @Published var browserProfile: WhatsAppBrowserProfile {
+        didSet {
+            defaults.set(browserProfile.rawValue, forKey: Keys.browserProfile)
+        }
+    }
+
     var voiceX10ConfigJSON: String {
         let obj: [String: Any] = [
             "enabled": voiceX10Enabled,
@@ -290,5 +311,7 @@ final class WhatsAppPreferences: ObservableObject {
         self.keepScreenAwake = awake
         UIApplication.shared.isIdleTimerDisabled = awake
         self.backgroundKeepAlive = defaults.object(forKey: Keys.backgroundKeepAlive) as? Bool ?? true
+        let profRaw = defaults.string(forKey: Keys.browserProfile) ?? WhatsAppBrowserProfile.safariMac.rawValue
+        self.browserProfile = WhatsAppBrowserProfile(rawValue: profRaw) ?? .safariMac
     }
 }

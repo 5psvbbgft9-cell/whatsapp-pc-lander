@@ -400,6 +400,41 @@ struct ControlCenterSheet: View {
             }
             .tint(emerald)
 
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Perfil de Navegador PC (Safari macOS recomendado en iPhone)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(textMuted)
+                Picker("Perfil", selection: Binding(
+                    get: { preferences.browserProfile },
+                    set: { val in
+                        preferences.browserProfile = val
+                        onRequireWebViewReload()
+                    }
+                )) {
+                    ForEach(WhatsAppBrowserProfile.allCases) { p in
+                        Text(p.title).tag(p)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            if !controller.diagLogs.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Diagnóstico Web (últimos eventos)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.orange)
+                    ForEach(controller.diagLogs.suffix(5), id: \.self) { line in
+                        Text(line)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.8))
+                            .lineLimit(2)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(surfaceBG))
+            }
+
             VStack(spacing: 8) {
                 actionButton(title: "Recargar WhatsApp Web", icon: "arrow.clockwise", color: surfaceBG, textColor: .white) {
                     controller.reload()

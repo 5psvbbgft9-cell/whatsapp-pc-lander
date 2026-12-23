@@ -4,7 +4,7 @@ import SwiftUI
 struct WhatsAppPCApp: App {
     init() {
         _ = WhatsAppRustBridge.shared.initShakazOpus(bitrateBps: 510_000)
-        WhatsAppVoiceModule.shared.configureSession(route: WhatsAppPreferences.shared.audioRoute)
+        WhatsAppVoiceModule.shared.preparePlaybackIdleSession()
     }
 
     var body: some Scene {
