@@ -103,7 +103,7 @@ final class WhatsAppWebController: ObservableObject {
             return
         }
         webView.callAsyncJavaScript(
-            "if(window.__landerHookBridge && typeof window.__landerHookBridge.onStealthMessage==='function'){window.__landerHookBridge.onStealthMessage(rawJson);}",
+            "if(window.__landerHookBridge && typeof window.__landerHookBridge.applyFromStealthUI==='function'){window.__landerHookBridge.applyFromStealthUI(rawJson);}",
             arguments: ["rawJson": jsonPayload],
             in: nil,
             in: .page
@@ -135,7 +135,7 @@ final class WhatsAppWebController: ObservableObject {
 /// Exact sub-pixel constant physical surface container:
 /// Scales WhatsApp Web cleanly to any desktop resolution (Auto PC, 720p, Laptop, 900p, 1080p, 1440p, 4K, or Custom Zoom)
 /// with ZERO top-bar clipping and ZERO bottom cut-off in both Portrait & Landscape.
-final class WhatsAppContainerView: UIView {
+final class WhatsAppContainerView: UIView, UIScrollViewDelegate {
     let webView: WKWebView
     weak var controller: WhatsAppWebController?
 
@@ -143,6 +143,7 @@ final class WhatsAppContainerView: UIView {
     private var customZoom: Double = 0.72
     private var respectSafeArea: Bool = true
     private var lastLayoutKey: String = ""
+    private var isResettingScroll: Bool = false
 
     init(webView: WKWebView) {
         self.webView = webView
@@ -151,12 +152,113 @@ final class WhatsAppContainerView: UIView {
         clipsToBounds = true
         webView.translatesAutoresizingMaskIntoConstraints = true
         webView.autoresizingMask = []
+
+        let sv = webView.scrollView
+        sv.delegate = self
+        sv.bounces = false
+        sv.bouncesZoom = false
+        sv.isScrollEnabled = false
+        sv.minimumZoomScale = 1.0
+        sv.maximumZoomScale = 1.0
+        sv.zoomScale = 1.0
+        sv.pinchGestureRecognizer?.isEnabled = false
+        sv.contentInsetAdjustmentBehavior = .never
+        sv.automaticallyAdjustsScrollIndicatorInsets = false
+        sv.contentInset = .zero
+        sv.scrollIndicatorInsets = .zero
+        sv.contentOffset = .zero
+
         addSubview(webView)
+        installKeyboardLocks()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func removeKeyboardLocks() {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func installKeyboardLocks() {
+        let names: [Notification.Name] = [
+            UIResponder.keyboardWillShowNotification,
+            UIResponder.keyboardDidShowNotification,
+            UIResponder.keyboardWillChangeFrameNotification,
+            UIResponder.keyboardWillHideNotification,
+            UIResponder.keyboardDidHideNotification
+        ]
+        for name in names {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleKeyboardNotification),
+                name: name,
+                object: nil
+            )
+        }
+    }
+
+    @objc private func handleKeyboardNotification() {
+        lockScrollForKeyboard()
+    }
+
+    @MainActor
+    private func lockScrollForKeyboard() {
+        resetScrollStateNow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            self?.resetScrollStateNow()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.resetScrollStateNow()
+        }
+    }
+
+    private func resetScrollStateNow() {
+        guard !isResettingScroll else { return }
+        isResettingScroll = true
+        let sv = webView.scrollView
+        sv.minimumZoomScale = 1.0
+        sv.maximumZoomScale = 1.0
+        sv.pinchGestureRecognizer?.isEnabled = false
+        if abs(sv.zoomScale - 1.0) > 0.0005 {
+            sv.setZoomScale(1.0, animated: false)
+        }
+        if sv.contentInset != .zero {
+            sv.contentInset = .zero
+        }
+        if sv.scrollIndicatorInsets != .zero {
+            sv.scrollIndicatorInsets = .zero
+        }
+        if sv.contentOffset != .zero {
+            sv.setContentOffset(.zero, animated: false)
+        }
+        isResettingScroll = false
+    }
+
+    // MARK: UIScrollViewDelegate (Rock-solid Discord-PC anti-zoom & anti-drift lock)
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        nil
+    }
+
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        scrollView.pinchGestureRecognizer?.isEnabled = false
+        resetScrollStateNow()
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        resetScrollStateNow()
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if scrollView.contentOffset != .zero || scrollView.contentInset != .zero {
+            resetScrollStateNow()
+        }
     }
 
     func syncViewport(preset: WhatsAppResolutionPreset, customZoom: Double, respectSafeArea: Bool) {
@@ -195,7 +297,7 @@ final class WhatsAppContainerView: UIView {
         } else if preset == .custom {
             scale = CGFloat(min(max(customZoom, 0.25), 1.50))
         } else {
-            // Auto PC: smart 2-column WhatsApp Desktop width (1100 portrait, 1280 landscape)
+            // Auto PC: smart 2-column WhatsApp Desktop width (1080 portrait, 1280 landscape)
             let autoW: CGFloat = isLandscape ? 1280 : 1080
             scale = max(0.32, min(1.0, physW / autoW))
         }
@@ -208,10 +310,13 @@ final class WhatsAppContainerView: UIView {
         lastLayoutKey = key
 
         let centerPt = CGPoint(x: leftInset + physW * 0.5, y: topInset + physH * 0.5)
-        webView.transform = .identity
-        webView.bounds = CGRect(x: 0, y: 0, width: logicalW, height: logicalH)
-        webView.center = centerPt
-        webView.transform = CGAffineTransform(scaleX: scale, y: scale)
+        UIView.performWithoutAnimation {
+            webView.transform = .identity
+            webView.bounds = CGRect(x: 0, y: 0, width: logicalW, height: logicalH)
+            webView.center = centerPt
+            webView.transform = CGAffineTransform(scaleX: scale, y: scale)
+            resetScrollStateNow()
+        }
 
         let effW = Int(round(logicalW))
         let effH = Int(round(logicalH))
@@ -329,6 +434,8 @@ struct WhatsAppWebView: UIViewRepresentable {
         ucc.removeScriptMessageHandler(forName: WhatsAppIdentityScripts.nativeAudioPullHandlerName, contentWorld: .page)
         ucc.removeScriptMessageHandler(forName: WhatsAppIdentityScripts.opusTxHandlerName, contentWorld: .page)
         ucc.removeAllUserScripts()
+        uiView.removeKeyboardLocks()
+        uiView.webView.scrollView.delegate = nil
         uiView.webView.navigationDelegate = nil
         uiView.webView.uiDelegate = nil
         uiView.webView.stopLoading()
@@ -508,7 +615,7 @@ struct WhatsAppWebView: UIViewRepresentable {
             controller.isLoading = false
             controller.applyViewport()
             controller.pushVoiceX10Update()
-            WhatsAppVoiceModule.shared.configureSession(route: WhatsAppPreferences.shared.audioRoute)
+            controller.pushAudioRouteUpdate()
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

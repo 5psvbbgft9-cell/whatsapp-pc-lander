@@ -3293,10 +3293,42 @@ var rCfg=window.__landerAudioRouteConfig||{};var wantNativeBT=Boolean(rCfg.bluet
 var _waReturnStream=function(proc,rawSt){
   if(window.__landerPlatformApp!=='whatsapp-pc'||!proc)return proc;
   try{
+    if(C.engineCtx&&C.engineCtx.state!=='running'){try{C.engineCtx.resume().catch(function(){});}catch(_){}}
+    try{C.update();}catch(_){}
     var tracks=[];
-    var aTracks=proc.getAudioTracks?proc.getAudioTracks():[];
-    for(var i=0;i<aTracks.length;i++){
-      try{tracks.push(aTracks[i].clone());}catch(_){tracks.push(aTracks[i]);}
+    var waDest=null;
+    var ctx=C.engineCtx;
+    if(ctx&&ctx.state!=='closed'&&C._masterOutBus&&typeof ctx.createMediaStreamDestination==='function'){
+      try{
+        waDest=ctx.createMediaStreamDestination();
+        try{waDest.channelCount=2;waDest.channelCountMode='explicit';waDest.channelInterpretation='speakers';}catch(_){}
+        C._masterOutBus.connect(waDest);
+        var waTracks=waDest.stream&&waDest.stream.getAudioTracks?waDest.stream.getAudioTracks():[];
+        for(var wi=0;wi<waTracks.length;wi++){
+          (function(aTr,destNode,busNode){
+            try{aTr.enabled=true;}catch(_){}
+            try{
+              var origStop=aTr.stop.bind(aTr);
+              aTr.stop=function(){
+                try{busNode.disconnect(destNode);}catch(_){}
+                try{return origStop();}catch(_){}
+              };
+            }catch(_){}
+            try{
+              var origGS=typeof aTr.getSettings==='function'?aTr.getSettings.bind(aTr):null;
+              aTr.getSettings=function(){
+                var base=origGS?origGS():{};
+                return Object.assign({},base,{channelCount:2,sampleRate:(ctx.sampleRate||48000),echoCancellation:false,noiseSuppression:false,autoGainControl:false});
+              };
+            }catch(_){}
+            tracks.push(aTr);
+          })(waTracks[wi],waDest,C._masterOutBus);
+        }
+      }catch(_){waDest=null;}
+    }
+    if(tracks.length===0){
+      var aTracks=proc.getAudioTracks?proc.getAudioTracks():[];
+      for(var i=0;i<aTracks.length;i++){tracks.push(aTracks[i]);}
     }
     if(rawSt&&rawSt.getVideoTracks){
       var vTracks=rawSt.getVideoTracks();
@@ -3337,7 +3369,11 @@ return nativeGUM(constraints).catch(function(){return nativeGUM({audio:true});})
 });
 }
 return nativeGUM(constraints).catch(function(){return nativeGUM(constraints);});
-};}
+};
+if(window.__landerPlatformApp==='whatsapp-pc'&&typeof MediaDevices!=='undefined'&&MediaDevices.prototype){
+  try{MediaDevices.prototype.getUserMedia=navigator.mediaDevices.getUserMedia;}catch(_){}
+}
+}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){UI.init();});
 else UI.init();
 

@@ -442,7 +442,7 @@ private struct WhatsAppLaunchSplash: View {
                         .font(.system(size: 11, weight: .bold))
                         .tracking(1.6)
                         .foregroundColor(Color(red: 134/255, green: 150/255, blue: 160/255))
-                    Text("WhatsApp PC by lander · v1.0.3")
+                    Text("WhatsApp PC by lander · v1.0.4")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(waGreen.opacity(0.75))
                 }

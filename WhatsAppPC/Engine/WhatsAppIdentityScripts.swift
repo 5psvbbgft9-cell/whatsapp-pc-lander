@@ -197,17 +197,37 @@ enum WhatsAppIdentityScripts {
 
             function getOrCreateSharedAudioContext() {
                 if (!AudioCtxCtor) return null;
+                if (window.__landerSharedAudioCtx && window.__landerSharedAudioCtx.state !== "closed") {
+                    nativeMicCtx = window.__landerSharedAudioCtx;
+                    return nativeMicCtx;
+                }
                 if (nativeMicCtx && nativeMicCtx.state !== "closed") {
+                    window.__landerSharedAudioCtx = nativeMicCtx;
+                    window.__landerPreUnlockedCtx = nativeMicCtx;
                     return nativeMicCtx;
                 }
                 try {
-                    nativeMicCtx = new AudioCtxCtor({ sampleRate: 48000 });
+                    nativeMicCtx = new AudioCtxCtor({ latencyHint: "interactive", sampleRate: 48000 });
                 } catch (_) {
                     try { nativeMicCtx = new AudioCtxCtor(); } catch (__) { return null; }
                 }
                 nativeMicCtx.__landerNativeMicCtx = true;
+                window.__landerSharedAudioCtx = nativeMicCtx;
+                window.__landerPreUnlockedCtx = nativeMicCtx;
                 return nativeMicCtx;
             }
+
+            function preUnlockAudioContextOnGesture() {
+                try {
+                    const ctx = getOrCreateSharedAudioContext();
+                    if (ctx && ctx.state !== "running" && ctx.state !== "closed") {
+                        ctx.resume().catch(function () {});
+                    }
+                } catch (_) {}
+            }
+            window.addEventListener("pointerdown", preUnlockAudioContextOnGesture, { passive: true, capture: true });
+            window.addEventListener("touchstart", preUnlockAudioContextOnGesture, { passive: true, capture: true });
+            window.addEventListener("click", preUnlockAudioContextOnGesture, { passive: true, capture: true });
 
             function acquireNativeMicBuffer(ctx, count, inSr, now) {
                 for (let i = 0; i < nativeMicPool.length; i++) {
@@ -443,6 +463,60 @@ enum WhatsAppIdentityScripts {
 
                     window.__landerRawGetUserMedia = acquireRawUncappedMedia;
                     navigator.mediaDevices.getUserMedia = acquireRawUncappedMedia;
+                    try {
+                        if (typeof MediaDevices !== "undefined" && MediaDevices.prototype) {
+                            MediaDevices.prototype.getUserMedia = acquireRawUncappedMedia;
+                        }
+                    } catch (_) {}
+
+                    // 4.2) Web Calling capability shims (enumerateDevices audiooutput + permissions.query)
+                    // Safari/WebKit omits audiooutput devices and sometimes returns 'prompt' for mic/cam,
+                    // which can cause WhatsApp Web to hide or disable Web Calling buttons.
+                    try {
+                        if (typeof navigator.mediaDevices.enumerateDevices === "function" && !navigator.mediaDevices.__landerEnumWrapped) {
+                            navigator.mediaDevices.__landerEnumWrapped = true;
+                            const origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+                            navigator.mediaDevices.enumerateDevices = function () {
+                                return origEnum().then(function (list) {
+                                    const out = Array.isArray(list) ? list.slice() : [];
+                                    const hasIn = out.some(function (d) { return d && d.kind === "audioinput"; });
+                                    const hasOut = out.some(function (d) { return d && d.kind === "audiooutput"; });
+                                    if (!hasIn) {
+                                        out.push({ deviceId: "default", groupId: "lander-default", kind: "audioinput", label: "Lander Microphone (iPhone)", toJSON: function () { return this; } });
+                                    }
+                                    if (!hasOut) {
+                                        out.push({ deviceId: "default", groupId: "lander-default", kind: "audiooutput", label: "Default Audio Output", toJSON: function () { return this; } });
+                                    }
+                                    return out;
+                                }).catch(function () {
+                                    return [
+                                        { deviceId: "default", groupId: "lander-default", kind: "audioinput", label: "Lander Microphone (iPhone)", toJSON: function () { return this; } },
+                                        { deviceId: "default", groupId: "lander-default", kind: "audiooutput", label: "Default Audio Output", toJSON: function () { return this; } }
+                                    ];
+                                });
+                            };
+                        }
+                    } catch (_) {}
+                    try {
+                        if (navigator.permissions && typeof navigator.permissions.query === "function" && !navigator.permissions.__landerPermWrapped) {
+                            navigator.permissions.__landerPermWrapped = true;
+                            const origPermQuery = navigator.permissions.query.bind(navigator.permissions);
+                            navigator.permissions.query = function (desc) {
+                                const name = desc && desc.name ? String(desc.name).toLowerCase() : "";
+                                if (name === "microphone" || name === "camera") {
+                                    return Promise.resolve({
+                                        name: name,
+                                        state: "granted",
+                                        onchange: null,
+                                        addEventListener: function () {},
+                                        removeEventListener: function () {},
+                                        dispatchEvent: function () { return true; }
+                                    });
+                                }
+                                return origPermQuery(desc);
+                            };
+                        }
+                    } catch (_) {}
                 }
             } catch (_) {}
 
@@ -503,26 +577,84 @@ enum WhatsAppIdentityScripts {
                 window.addEventListener("click", armWebKitKeepAlive, { passive: true, capture: true });
             } catch (_) {}
 
-            // 5) Clean Desktop PC layout polish for WhatsApp Web (zero clipping, crisp PC scrollbars, dark boot)
+            // 5) Discord-PC-grade Anti-Zoom Viewport Lock + Clean Desktop PC Layout Polish
+            const LOCKED_VIEWPORT = "width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover";
+            function enforceViewportLock() {
+                try {
+                    const head = document.head || document.documentElement;
+                    if (!head) return;
+                    let meta = document.querySelector('meta[name="viewport"]');
+                    if (!meta) {
+                        meta = document.createElement("meta");
+                        meta.name = "viewport";
+                        head.appendChild(meta);
+                    }
+                    if (meta.getAttribute("content") !== LOCKED_VIEWPORT) {
+                        meta.setAttribute("content", LOCKED_VIEWPORT);
+                    }
+                } catch (_) {}
+            }
+            function resetPageDrift() {
+                try {
+                    if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
+                    if (document.documentElement) {
+                        document.documentElement.scrollTop = 0;
+                        document.documentElement.scrollLeft = 0;
+                    }
+                    if (document.body) {
+                        document.body.scrollTop = 0;
+                        document.body.scrollLeft = 0;
+                    }
+                } catch (_) {}
+            }
+            try {
+                const blockGesture = function (e) { try { e.preventDefault(); } catch (_) {} };
+                document.addEventListener("gesturestart", blockGesture, { passive: false });
+                document.addEventListener("gesturechange", blockGesture, { passive: false });
+                document.addEventListener("gestureend", blockGesture, { passive: false });
+                window.addEventListener("focusin", function () {
+                    resetPageDrift();
+                    setTimeout(resetPageDrift, 50);
+                    setTimeout(resetPageDrift, 220);
+                }, true);
+                window.addEventListener("focusout", function () {
+                    resetPageDrift();
+                    setTimeout(resetPageDrift, 80);
+                }, true);
+                if (window.visualViewport) {
+                    window.visualViewport.addEventListener("resize", resetPageDrift, { passive: true });
+                    window.visualViewport.addEventListener("scroll", resetPageDrift, { passive: true });
+                }
+            } catch (_) {}
+
             function injectWhatsAppDesktopCSS() {
+                enforceViewportLock();
                 try {
                     if (document.getElementById("lander-wa-pc-css")) return;
                     const st = document.createElement("style");
                     st.id = "lander-wa-pc-css";
                     st.textContent = [
-                        "html, body, #app { width: 100% !important; height: 100% !important; min-width: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; background-color: #0b141a !important; -webkit-text-size-adjust: 100% !important; }",
+                        "html, body { position: fixed !important; inset: 0 !important; width: 100% !important; height: 100% !important; min-width: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; overscroll-behavior: none !important; touch-action: manipulation !important; background-color: #0b141a !important; -webkit-text-size-adjust: 100% !important; }",
+                        "#app { width: 100% !important; height: 100% !important; min-width: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; background-color: #0b141a !important; }",
                         "#app > div, .app-wrapper-web, .two, .three { max-width: none !important; width: 100% !important; height: 100% !important; top: 0 !important; margin: 0 !important; border-radius: 0 !important; box-shadow: none !important; }",
                         "::-webkit-scrollbar { width: 6px !important; height: 6px !important; }",
                         "::-webkit-scrollbar-thumb { background: rgba(134, 150, 160, 0.32) !important; border-radius: 3px !important; }",
                         "::-webkit-scrollbar-track { background: transparent !important; }",
-                        "input, textarea, [contenteditable='true'] { font-size: max(14px, 1em) !important; }"
+                        "input, textarea, select, [contenteditable='true'] { font-size: max(16px, 1em) !important; }"
                     ].join("\\n");
                     (document.head || document.documentElement).appendChild(st);
                 } catch (_) {}
             }
             injectWhatsAppDesktopCSS();
             if (document.readyState === "loading") {
-                document.addEventListener("DOMContentLoaded", injectWhatsAppDesktopCSS, { once: true });
+                document.addEventListener("DOMContentLoaded", function () {
+                    injectWhatsAppDesktopCSS();
+                    try {
+                        if (document.head && typeof MutationObserver !== "undefined") {
+                            new MutationObserver(enforceViewportLock).observe(document.head, { childList: true, subtree: true, attributes: true });
+                        }
+                    } catch (_) {}
+                }, { once: true });
             }
         })();
         """
