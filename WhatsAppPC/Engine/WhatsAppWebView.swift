@@ -583,20 +583,25 @@ struct WhatsAppWebView: UIViewRepresentable {
                 let op = (body["op"] as? String) ?? "pull"
                 let slot = (body["slot"] as? NSNumber)?.intValue ?? 1
                 switch op {
-                case "begin":
-                    let ok = DiscordNativeAudioStreamer.shared.beginPullSession(slot: slot)
-                    replyHandler(["ok": ok, "slot": slot], nil)
+                case "reset":
+                    DiscordNativeAudioStreamer.shared.resetSession(slot: slot)
+                    replyHandler(["ok": true, "slot": slot], nil)
                 case "stop":
-                    DiscordNativeAudioStreamer.shared.stopStreaming(slot: slot)
+                    if body["slot"] != nil {
+                        DiscordNativeAudioStreamer.shared.stopStreaming(slot: slot)
+                    } else {
+                        DiscordNativeAudioStreamer.shared.stopAll()
+                    }
                     replyHandler(["ok": true, "slot": slot], nil)
                 case "rawFile":
-                    DiscordNativeAudioStreamer.shared.readRawFileBase64(slot: slot) { payload in
+                    DiscordNativeAudioStreamer.shared.readRawFileForWebFallback(slot: slot) { payload in
                         DispatchQueue.main.async {
                             replyHandler(payload, nil)
                         }
                     }
                 default:
-                    DiscordNativeAudioStreamer.shared.pullNextChunk(slot: slot) { payload in
+                    let loop = (body["loop"] as? NSNumber)?.boolValue ?? true
+                    DiscordNativeAudioStreamer.shared.pullNextPCMChunk(slot: slot, loop: loop) { payload in
                         DispatchQueue.main.async {
                             replyHandler(payload, nil)
                         }
