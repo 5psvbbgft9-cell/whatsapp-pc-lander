@@ -1,19 +1,39 @@
-import Foundation
 import AVFoundation
 import Combine
+import Foundation
+import UIKit
 
 @MainActor
 final class WhatsAppVoiceModule: ObservableObject {
     static let shared = WhatsAppVoiceModule()
 
-    @Published private(set) var activeRouteName: String = "Sistema"
+    @Published private(set) var activeRouteName: String = "Altavoz"
+    @Published private(set) var activeInputRouteName: String = "Micrófono iPhone"
+    @Published private(set) var isBluetoothConnected: Bool = false
+    @Published private(set) var isA2DPSplitActive: Bool = false
     @Published private(set) var micGranted: Bool = false
+    @Published private(set) var nativeMicActive: Bool = false
+    @Published private(set) var nativeMicPacketsSent: Int = 0
+    @Published private(set) var nativeMicInputLevelDB: Float = -80.0
+
+    var onNativeMicPCMChunk: (@Sendable (String, Double) -> Void)?
+    var onNativeMicFailed: (@MainActor () -> Void)?
+    var onBluetoothStateChanged: (@MainActor (Bool) -> Void)?
 
     private var interruptionObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
+    private var nativeMicEngine: AVAudioEngine?
+    private var nativeMicConfigObserver: NSObjectProtocol?
+    private var nativeMicHealthTask: Task<Void, Never>?
+    private var nativeMicRestartTask: Task<Void, Never>?
+    private var isApplyingSession: Bool = false
+    private var isCaptureDesired: Bool = false
+    private var resumeAfterInterruption: Bool = false
+    private var nativeMicRetryCount: Int = 0
 
     private init() {
         refreshPermission()
+        refreshRouteState(notifyIfChanged: false)
         installObservers()
     }
 
@@ -43,51 +63,393 @@ final class WhatsAppVoiceModule: ObservableObject {
         }
     }
 
-    /// Configures AVAudioSession in `.playAndRecord` + `.default` so Bluetooth A2DP stays 48 kHz Stereo
-    /// while WhatsApp Web records voice notes, runs calls, or monitors audio through the Lander Hook.
-    func configureSession(route: WhatsAppAudioRoute) {
-        let session = AVAudioSession.sharedInstance()
-        var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .allowBluetooth]
-        if route == .speaker {
-            options.insert(.defaultToSpeaker)
-        } else if route == .auto {
-            // Keep defaultToSpeaker only when no wired/BT output is connected
-            let outputs = session.currentRoute.outputs
-            let hasExternal = outputs.contains { out in
-                out.portType == .headphones || out.portType == .bluetoothA2DP ||
-                out.portType == .bluetoothHFP || out.portType == .bluetoothLE ||
-                out.portType == .usbAudio
+    // MARK: - Bluetooth / Route Detection
+
+    private func hasBluetoothAvailable(session: AVAudioSession) -> Bool {
+        let btPorts: Set<AVAudioSession.Port> = [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE]
+        if session.currentRoute.outputs.contains(where: { btPorts.contains($0.portType) }) {
+            return true
+        }
+        if session.currentRoute.inputs.contains(where: { btPorts.contains($0.portType) }) {
+            return true
+        }
+        if let inputs = session.availableInputs, inputs.contains(where: { btPorts.contains($0.portType) }) {
+            return true
+        }
+        return false
+    }
+
+    private func hasExternalAudioRoute(session: AVAudioSession) -> Bool {
+        let extPorts: Set<AVAudioSession.Port> = [
+            .headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .usbAudio, .carAudio, .airPlay
+        ]
+        return session.currentRoute.outputs.contains(where: { extPorts.contains($0.portType) })
+    }
+
+    private func isStuckOnHFP(session: AVAudioSession) -> Bool {
+        session.currentRoute.outputs.contains(where: { $0.portType == .bluetoothHFP })
+            || session.currentRoute.inputs.contains(where: { $0.portType == .bluetoothHFP })
+    }
+
+    private func selectPreferredBuiltInMic(on session: AVAudioSession) {
+        guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
+            return
+        }
+        if let dataSources = builtInMic.dataSources, !dataSources.isEmpty {
+            let preferredSource = dataSources.first(where: { $0.orientation == .front })
+                ?? dataSources.first(where: { $0.orientation == .bottom })
+                ?? dataSources.first
+            if let preferredSource {
+                try? builtInMic.setPreferredDataSource(preferredSource)
             }
-            if !hasExternal {
+        }
+        try? session.setPreferredInput(builtInMic)
+    }
+
+    /// Configures AVAudioSession identically to Discord PC A2DP Split:
+    /// - When Bluetooth headphones are connected AND input is `.builtInMic` (default) AND output isn't speaker/receiver:
+    ///   uses `.playAndRecord`, mode `.default`, options `[.allowBluetoothA2DP, .mixWithOthers]` (NO `.allowBluetooth` HFP!)
+    ///   and pins `preferredInput` to iPhone's `builtInMic` so audio stays 48 kHz Stereo A2DP while speaking on iPhone mic!
+    func configureSession(route: WhatsAppAudioRoute, allowForceCycle: Bool = false) {
+        let prefs = WhatsAppPreferences.shared
+        let session = AVAudioSession.sharedInstance()
+        let btAvailable = hasBluetoothAvailable(session: session)
+        let wantsA2DPSplit = (btAvailable || route == .bluetoothA2DP)
+            && prefs.audioInputRoute == .builtInMic
+            && route != .speaker
+            && route != .receiver
+
+        let sessionMode: AVAudioSession.Mode
+        var options: AVAudioSession.CategoryOptions = []
+
+        if route == .speaker {
+            sessionMode = .default
+            options.insert(.defaultToSpeaker)
+        } else if route == .receiver {
+            sessionMode = .voiceChat
+        } else if prefs.audioInputRoute == .bluetoothHFP {
+            sessionMode = .voiceChat
+            options.insert(.allowBluetooth)
+            options.insert(.allowBluetoothA2DP)
+        } else if wantsA2DPSplit {
+            // Exact Discord PC v10.9 A2DP Split: Host AVAudioEngine captures iPhone builtInMic while
+            // WebKit GPUProcess plays WhatsApp audio to Bluetooth 48 kHz Stereo A2DP (`audioSession.type="playback"`).
+            // `.mixWithOthers` prevents CoreAudio interruption between Host & GPUProcess; omitting `.allowBluetooth` prevents HFP SCO!
+            sessionMode = .default
+            options = [.allowBluetoothA2DP, .mixWithOthers]
+        } else {
+            sessionMode = .default
+            options.insert(.allowBluetoothA2DP)
+            if !btAvailable && !hasExternalAudioRoute(session: session) {
                 options.insert(.defaultToSpeaker)
             }
         }
-        do {
-            try session.setCategory(.playAndRecord, mode: .default, options: options)
-            try? session.setPreferredSampleRate(48_000)
-            try? session.setPreferredIOBufferDuration(0.010)
+
+        isApplyingSession = true
+        defer { isApplyingSession = false }
+
+        let applyInputsAndOutputs = {
+            if prefs.audioInputRoute == .bluetoothHFP {
+                if let hfpMic = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
+                    try? session.setPreferredInput(hfpMic)
+                }
+            } else if btAvailable || wantsA2DPSplit {
+                self.selectPreferredBuiltInMic(on: session)
+            }
+
             if route == .speaker {
                 try? session.overrideOutputAudioPort(.speaker)
-            } else {
+            } else if route == .receiver {
                 try? session.overrideOutputAudioPort(.none)
+            } else if wantsA2DPSplit || self.hasExternalAudioRoute(session: session) || btAvailable {
+                try? session.overrideOutputAudioPort(.none)
+            } else {
+                try? session.overrideOutputAudioPort(.speaker)
             }
+        }
+
+        do {
+            try session.setCategory(.playAndRecord, mode: sessionMode, options: options)
+            try? session.setPreferredSampleRate(48_000.0)
+            try? session.setPreferredIOBufferDuration(wantsA2DPSplit ? 0.020 : 0.010)
+            applyInputsAndOutputs()
             try session.setActive(true, options: [])
+            applyInputsAndOutputs()
+
+            if allowForceCycle && !nativeMicActive && wantsA2DPSplit && isStuckOnHFP(session: session) {
+                try? session.setActive(false, options: [])
+                try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .mixWithOthers])
+                try? session.setPreferredSampleRate(48_000.0)
+                try? session.setPreferredIOBufferDuration(0.020)
+                applyInputsAndOutputs()
+                try session.setActive(true, options: [])
+                applyInputsAndOutputs()
+            }
         } catch {
-            // Fallback best-effort
-            try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .defaultToSpeaker])
+            try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .mixWithOthers])
             try? session.setActive(true, options: [])
         }
-        refreshRouteName()
+
+        refreshRouteState(notifyIfChanged: true)
     }
 
-    func refreshRouteName() {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        if let first = outputs.first {
-            activeRouteName = first.portName
+    func applyUpdatedRoutePreferences() {
+        let prefs = WhatsAppPreferences.shared
+        let btNow = hasBluetoothAvailable(session: AVAudioSession.sharedInstance())
+        let wantsSplit = btNow
+            && prefs.audioInputRoute == .builtInMic
+            && prefs.audioRoute != .speaker
+            && prefs.audioRoute != .receiver
+
+        if nativeMicActive && !wantsSplit {
+            stopNativeMicCapture(keepDesired: false)
+        }
+        configureSession(route: prefs.audioRoute, allowForceCycle: wantsSplit)
+        if wantsSplit && isCaptureDesired && !nativeMicActive {
+            startNativeMicCapture()
+        }
+        onBluetoothStateChanged?(isBluetoothConnected)
+    }
+
+    func refreshRouteState(notifyIfChanged: Bool = true) {
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs
+        let inputs = session.currentRoute.inputs
+        let prevBT = isBluetoothConnected
+        let btNow = hasBluetoothAvailable(session: session)
+        isBluetoothConnected = btNow
+
+        if let out = outputs.first {
+            activeRouteName = out.portName
         } else {
             activeRouteName = "Altavoz iPhone"
         }
+
+        if let inp = inputs.first {
+            activeInputRouteName = inp.portName
+        } else {
+            activeInputRouteName = WhatsAppPreferences.shared.audioInputRoute.title
+        }
+
+        let outIsA2DP = outputs.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE })
+        let inpIsBuiltIn = inputs.first?.portType == .builtInMic || WhatsAppPreferences.shared.audioInputRoute == .builtInMic
+        isA2DPSplitActive = (outIsA2DP && inpIsBuiltIn) || (btNow && nativeMicActive)
+
+        if notifyIfChanged && prevBT != btNow {
+            onBluetoothStateChanged?(btNow)
+        }
     }
+
+    // MARK: - Native AVAudioEngine Built-in Mic Capture (Bluetooth A2DP Split)
+
+    func startNativeMicCapture() {
+        isCaptureDesired = true
+        resumeAfterInterruption = false
+        let session = AVAudioSession.sharedInstance()
+        switch session.recordPermission {
+        case .granted:
+            micGranted = true
+            beginNativeMicEngine()
+        case .undetermined:
+            session.requestRecordPermission { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.micGranted = granted
+                    if granted {
+                        self.beginNativeMicEngine()
+                    } else {
+                        self.onNativeMicFailed?()
+                    }
+                }
+            }
+        case .denied:
+            micGranted = false
+            onNativeMicFailed?()
+        @unknown default:
+            beginNativeMicEngine()
+        }
+    }
+
+    private func beginNativeMicEngine() {
+        let prefs = WhatsAppPreferences.shared
+        let session = AVAudioSession.sharedInstance()
+        stopNativeMicCapture(keepDesired: true)
+
+        // Configure & force-cycle AVAudioSession STRICTLY BEFORE creating AVAudioEngine!
+        let btNow = hasBluetoothAvailable(session: session)
+        configureSession(route: prefs.audioRoute, allowForceCycle: btNow)
+
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.channelCount > 0, hwFormat.sampleRate > 0 else {
+            if nativeMicRetryCount < 3 && isCaptureDesired {
+                nativeMicRetryCount += 1
+                scheduleNativeMicRestart(delayNs: 180_000_000)
+                return
+            }
+            nativeMicActive = false
+            nativeMicRetryCount = 0
+            prepareWebKitFallbackAudioSession()
+            onNativeMicFailed?()
+            return
+        }
+
+        let bufferFrames: AVAudioFrameCount = 2048
+        let chunkCallback = onNativeMicPCMChunk
+        let counter = WaMicChunkCounter()
+        let telemetryThrottle = WaMicTapThrottle(minInterval: 0.30)
+        let processor = WaNativeMicTapProcessor(targetChunkSamples: 2048)
+
+        Self.installNativeMicTap(
+            on: inputNode,
+            bufferFrames: bufferFrames,
+            processor: processor,
+            counter: counter,
+            telemetryThrottle: telemetryThrottle,
+            chunkCallback: chunkCallback
+        ) { [weak self] pktCount, peakDB in
+            Task { @MainActor [weak self] in
+                guard let self, self.nativeMicActive else { return }
+                self.nativeMicPacketsSent = pktCount
+                self.nativeMicInputLevelDB = peakDB
+            }
+        }
+
+        nativeMicConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.nativeMicActive, self.isCaptureDesired else { return }
+                let stopped = !(self.nativeMicEngine?.isRunning ?? false)
+                let activeSession = AVAudioSession.sharedInstance()
+                if stopped || self.isStuckOnHFP(session: activeSession) {
+                    self.scheduleNativeMicRestart(delayNs: 220_000_000)
+                }
+            }
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+            nativeMicEngine = engine
+            nativeMicActive = true
+            nativeMicPacketsSent = 0
+            nativeMicInputLevelDB = -80.0
+            refreshRouteState(notifyIfChanged: true)
+
+            nativeMicHealthTask?.cancel()
+            nativeMicHealthTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard !Task.isCancelled, let self, self.nativeMicActive, self.isCaptureDesired else { return }
+                let running = self.nativeMicEngine?.isRunning ?? false
+                if running && counter.value() > 0 {
+                    self.nativeMicRetryCount = 0
+                } else if self.nativeMicRetryCount < 2 {
+                    self.nativeMicRetryCount += 1
+                    self.scheduleNativeMicRestart(delayNs: 180_000_000)
+                } else {
+                    self.stopNativeMicCapture(keepDesired: false)
+                    self.nativeMicRetryCount = 0
+                    self.prepareWebKitFallbackAudioSession()
+                    self.onNativeMicFailed?()
+                }
+            }
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            if let obs = nativeMicConfigObserver {
+                NotificationCenter.default.removeObserver(obs)
+                nativeMicConfigObserver = nil
+            }
+            nativeMicEngine = nil
+            nativeMicActive = false
+            nativeMicPacketsSent = 0
+            nativeMicInputLevelDB = -80.0
+            if nativeMicRetryCount < 2 && isCaptureDesired {
+                nativeMicRetryCount += 1
+                scheduleNativeMicRestart(delayNs: 220_000_000)
+            } else {
+                nativeMicRetryCount = 0
+                prepareWebKitFallbackAudioSession()
+                onNativeMicFailed?()
+            }
+        }
+    }
+
+    private func prepareWebKitFallbackAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        isApplyingSession = true
+        defer { isApplyingSession = false }
+        do {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+            try? session.setPreferredInput(nil)
+            try? session.overrideOutputAudioPort(.none)
+            try session.setActive(true, options: [])
+        } catch {}
+        refreshRouteState(notifyIfChanged: true)
+    }
+
+    private nonisolated static func installNativeMicTap(
+        on inputNode: AVAudioInputNode,
+        bufferFrames: AVAudioFrameCount,
+        processor: WaNativeMicTapProcessor,
+        counter: WaMicChunkCounter,
+        telemetryThrottle: WaMicTapThrottle,
+        chunkCallback: (@Sendable (String, Double) -> Void)?,
+        onTelemetry: @escaping @Sendable (Int, Float) -> Void
+    ) {
+        inputNode.installTap(onBus: 0, bufferSize: bufferFrames, format: nil) { buffer, _ in
+            guard let cb = chunkCallback else { return }
+            let chunks = processor.processAndAccumulate(buffer: buffer)
+            for item in chunks {
+                let count = counter.incrementAndGet()
+                cb(item.base64, item.sampleRate)
+                if telemetryThrottle.shouldEmit() {
+                    onTelemetry(count, item.peakDB)
+                }
+            }
+        }
+    }
+
+    private func scheduleNativeMicRestart(delayNs: UInt64) {
+        nativeMicRestartTask?.cancel()
+        nativeMicRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, let self, self.isCaptureDesired else { return }
+            self.beginNativeMicEngine()
+        }
+    }
+
+    func stopNativeMicCapture(keepDesired: Bool = false) {
+        resumeAfterInterruption = false
+        if !keepDesired {
+            isCaptureDesired = false
+            nativeMicRetryCount = 0
+        }
+        nativeMicHealthTask?.cancel()
+        nativeMicHealthTask = nil
+        nativeMicRestartTask?.cancel()
+        nativeMicRestartTask = nil
+        if let obs = nativeMicConfigObserver {
+            NotificationCenter.default.removeObserver(obs)
+            nativeMicConfigObserver = nil
+        }
+        if let engine = nativeMicEngine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            nativeMicEngine = nil
+        }
+        nativeMicActive = false
+        nativeMicPacketsSent = 0
+        nativeMicInputLevelDB = -80.0
+        if !keepDesired {
+            refreshRouteState(notifyIfChanged: true)
+        }
+    }
+
+    // MARK: - Observers
 
     private func installObservers() {
         interruptionObserver = NotificationCenter.default.addObserver(
@@ -98,9 +460,19 @@ final class WhatsAppVoiceModule: ObservableObject {
             guard let info = note.userInfo,
                   let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
-            if type == .ended {
-                Task { @MainActor [weak self] in
-                    self?.configureSession(route: WhatsAppPreferences.shared.audioRoute)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if type == .began {
+                    if self.nativeMicActive {
+                        self.resumeAfterInterruption = true
+                        self.stopNativeMicCapture(keepDesired: true)
+                    }
+                } else if type == .ended {
+                    self.configureSession(route: WhatsAppPreferences.shared.audioRoute)
+                    if self.resumeAfterInterruption || self.isCaptureDesired {
+                        self.resumeAfterInterruption = false
+                        self.scheduleNativeMicRestart(delayNs: 260_000_000)
+                    }
                 }
             }
         }
@@ -111,8 +483,210 @@ final class WhatsAppVoiceModule: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshRouteName()
+                guard let self, !self.isApplyingSession else { return }
+                let prevBT = self.isBluetoothConnected
+                self.refreshRouteState(notifyIfChanged: true)
+                let prefs = WhatsAppPreferences.shared
+                let session = AVAudioSession.sharedInstance()
+                let wantsSplit = self.isBluetoothConnected
+                    && prefs.audioInputRoute == .builtInMic
+                    && prefs.audioRoute != .speaker
+                    && prefs.audioRoute != .receiver
+
+                if wantsSplit && self.isStuckOnHFP(session: session) {
+                    if self.nativeMicActive {
+                        self.scheduleNativeMicRestart(delayNs: 220_000_000)
+                    } else {
+                        self.configureSession(route: prefs.audioRoute, allowForceCycle: true)
+                    }
+                } else if prevBT && !self.isBluetoothConnected && self.nativeMicActive {
+                    self.stopNativeMicCapture(keepDesired: false)
+                    self.configureSession(route: prefs.audioRoute)
+                }
             }
         }
+    }
+}
+
+// MARK: - Lock-Free CoreAudio Render Thread Helpers
+
+private final class WaMicChunkCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count: Int = 0
+    func incrementAndGet() -> Int {
+        lock.lock()
+        count += 1
+        let v = count
+        lock.unlock()
+        return v
+    }
+    func value() -> Int {
+        lock.lock()
+        let v = count
+        lock.unlock()
+        return v
+    }
+}
+
+private final class WaMicTapThrottle: @unchecked Sendable {
+    private let minInterval: CFAbsoluteTime
+    private let lock = NSLock()
+    private var lastEmit: CFAbsoluteTime = 0
+    init(minInterval: CFAbsoluteTime) {
+        self.minInterval = minInterval
+    }
+    func shouldEmit() -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        if now - lastEmit >= minInterval {
+            lastEmit = now
+            return true
+        }
+        return false
+    }
+}
+
+private final class WaNativeMicTapProcessor: @unchecked Sendable {
+    struct EncodedChunk {
+        let base64: String
+        let sampleRate: Double
+        let peakDB: Float
+    }
+
+    private var dcPrevX: Float = 0.0
+    private var dcPrevY: Float = 0.0
+    private var hpPrevX: Float = 0.0
+    private var hpPrevY: Float = 0.0
+    private var presenceLP: Float = 0.0
+    private var decimatePending: Bool = false
+    private var decimateCarry: Float = 0.0
+    private var cachedSampleRate: Double = 0.0
+    private var hpAlpha: Float = 0.989636
+    private var lpAlpha: Float = 0.210
+
+    private let targetChunkSamples: Int
+    private var pcmBytes: [UInt8]
+    private var accumulatedSamples: Int = 0
+    private var accumulatedPeak: Float = 0.0
+
+    init(targetChunkSamples: Int = 2048) {
+        let cap = max(512, targetChunkSamples)
+        self.targetChunkSamples = cap
+        self.pcmBytes = [UInt8](repeating: 0, count: cap * 2)
+    }
+
+    func processAndAccumulate(buffer: AVAudioPCMBuffer) -> [EncodedChunk] {
+        guard let floatData = buffer.floatChannelData else { return [] }
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0 else { return [] }
+
+        let hwSr = buffer.format.sampleRate > 8_000.0 ? buffer.format.sampleRate : 48_000.0
+        let shouldDecimate2x = hwSr >= 40_000.0
+        let outSr = shouldDecimate2x ? (hwSr * 0.5) : hwSr
+
+        if abs(hwSr - cachedSampleRate) > 1.0 {
+            cachedSampleRate = hwSr
+            let srFloat = Float(hwSr)
+            hpAlpha = 1.0 / (1.0 + (2.0 * Float.pi * 80.0) / srFloat)
+            lpAlpha = 1.0 - expf((-2.0 * Float.pi * 1_800.0) / srFloat)
+            decimatePending = false
+            decimateCarry = 0.0
+            accumulatedSamples = 0
+            accumulatedPeak = 0.0
+        }
+
+        let chCount = max(1, Int(buffer.format.channelCount))
+        let ch0 = floatData[0]
+        let ch1 = chCount > 1 ? floatData[1] : ch0
+
+        var dcX = dcPrevX
+        var dcY = dcPrevY
+        var hpX = hpPrevX
+        var hpY = hpPrevY
+        var lp = presenceLP
+        let hpA = hpAlpha
+        let lpA = lpAlpha
+
+        let baseGain: Float = 2.05
+        let presenceBoost: Float = 0.26
+        let limiterKnee: Float = 0.72
+        let limiterHeadroom: Float = 0.275
+
+        var emitted: [EncodedChunk] = []
+        let target = targetChunkSamples
+
+        for i in 0..<frameCount {
+            let rawIn: Float = chCount == 1 ? ch0[i] : (ch0[i] + ch1[i]) * 0.5
+            let x: Float = rawIn.isFinite ? rawIn : 0.0
+
+            let dcOut = x - dcX + 0.995 * dcY
+            dcX = x
+            dcY = dcOut
+
+            let hpOut = hpA * (hpY + dcOut - hpX)
+            hpX = dcOut
+            hpY = hpOut
+
+            lp += lpA * (hpOut - lp)
+            let present = hpOut + presenceBoost * (hpOut - lp)
+
+            let boosted = present * baseGain
+            let absVal = abs(boosted)
+            let limited: Float
+            if absVal <= limiterKnee {
+                limited = boosted
+            } else {
+                let shaped = limiterKnee + limiterHeadroom * tanhf((absVal - limiterKnee) / limiterHeadroom)
+                limited = boosted >= 0.0 ? shaped : -shaped
+            }
+
+            let outSample: Float
+            if shouldDecimate2x {
+                if !decimatePending {
+                    decimateCarry = limited
+                    decimatePending = true
+                    continue
+                } else {
+                    outSample = (decimateCarry + limited) * 0.5
+                    decimatePending = false
+                }
+            } else {
+                outSample = limited
+            }
+
+            let clamped = max(-1.0 as Float, min(1.0 as Float, outSample))
+            let mag = abs(clamped)
+            if mag > accumulatedPeak { accumulatedPeak = mag }
+
+            let intSample = Int16(clamped * 32767.0)
+            let u16 = UInt16(bitPattern: intSample)
+            let offset = accumulatedSamples &<< 1
+            pcmBytes[offset] = UInt8(truncatingIfNeeded: u16 & 0x00FF)
+            pcmBytes[offset &+ 1] = UInt8(truncatingIfNeeded: u16 &>> 8)
+            accumulatedSamples += 1
+
+            if accumulatedSamples >= target {
+                let byteCount = target * 2
+                let b64 = pcmBytes.withUnsafeMutableBytes { rawBuf -> String in
+                    guard let base = rawBuf.baseAddress else { return "" }
+                    let view = Data(bytesNoCopy: base, count: byteCount, deallocator: .none)
+                    return view.base64EncodedString()
+                }
+                let db: Float = accumulatedPeak > 0.0001
+                    ? max(-80.0, 20.0 * log10f(accumulatedPeak))
+                    : -80.0
+                emitted.append(EncodedChunk(base64: b64, sampleRate: outSr, peakDB: db))
+                accumulatedSamples = 0
+                accumulatedPeak = 0.0
+            }
+        }
+
+        dcPrevX = dcX
+        dcPrevY = dcY
+        hpPrevX = hpX
+        hpPrevY = hpY
+        presenceLP = lp
+        return emitted
     }
 }

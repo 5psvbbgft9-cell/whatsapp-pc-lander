@@ -11,13 +11,24 @@ enum WhatsAppIdentityScripts {
     static let nativeAudioPullHandlerName: String = "landerAudioPull"
     static let opusTxHandlerName: String = "landerOpusTx"
 
-    static func identityBootstrapScript(voiceX10ConfigJSON: String) -> String {
+    static func identityBootstrapScript(
+        voiceX10ConfigJSON: String,
+        audioRouteConfigJSON: String
+    ) -> String {
         """
         (function () {
             "use strict";
             if (window.__landerWhatsAppPCBootstrapped) return;
             window.__landerWhatsAppPCBootstrapped = true;
             window.__landerPlatformApp = "whatsapp-pc";
+
+            function postNative(payload) {
+                try {
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.whatsappNative) {
+                        window.webkit.messageHandlers.whatsappNative.postMessage(payload);
+                    }
+                } catch (_) {}
+            }
 
             // 1) Windows 11 Chrome 138 Desktop identity spoofing (prevents mobile download redirect)
             try {
@@ -34,6 +45,7 @@ enum WhatsAppIdentityScripts {
                 defineConst(navigator, "maxTouchPoints", 0);
                 defineConst(navigator, "hardwareConcurrency", Math.max(4, navigator.hardwareConcurrency || 6));
                 defineConst(navigator, "deviceMemory", 8);
+
                 if (!navigator.userAgentData) {
                     const brands = [
                         { brand: "Chromium", version: "138" },
@@ -77,7 +89,6 @@ enum WhatsAppIdentityScripts {
             window.__landerVoiceX10Config = VOICE_X10_CONFIG;
             window.__landerDiscordOutputVol = 1.0;
             window.__landerRemoteVoiceBoostPct = 100.0;
-
             window.__landerUpdateVoiceX10 = function (nextCfg) {
                 if (nextCfg && typeof nextCfg === "object") {
                     VOICE_X10_CONFIG = Object.assign({}, VOICE_X10_CONFIG, nextCfg);
@@ -114,19 +125,288 @@ enum WhatsAppIdentityScripts {
                 window.__landerShakazOpusInjector = true;
             })();
 
-            // 4) Notify native AVAudioSession whenever WhatsApp requests mic (voice notes / calls)
-            try {
-                if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function" && !navigator.mediaDevices.__landerWaMicNotified) {
-                    navigator.mediaDevices.__landerWaMicNotified = true;
-                    const rawGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-                    navigator.mediaDevices.getUserMedia = function (constraints) {
+            // 4) Discord-grade Bluetooth A2DP Split + Native iPhone Built-In Mic Bridge
+            // Keeps Bluetooth headphones in 48 kHz Stereo A2DP (`audioSession.type="playback"`)
+            // while Swift AVAudioEngine captures iPhone's builtInMic and feeds Lander Hook / WhatsApp Web!
+            window.__landerAudioRouteConfig = \(audioRouteConfigJSON);
+
+            const AudioCtxCtor = window.AudioContext || window.webkitAudioContext;
+            let nativeMicCtx = null;
+            let nativeMicDest = null;
+            let nativeMicVolGain = null;
+            let nativeMicDirectTap = null;
+            let nativeMicBusHolder = null;
+            let nativeMicRunning = false;
+            let nativeMicPacketCount = 0;
+            let nativeMicScheduledCount = 0;
+            let nativeMicNextPlayTime = 0;
+            let nativeMicFallbackUntil = 0;
+            let nativeMicPool = [];
+
+            function enforceA2DPPlaybackSession(enable) {
+                try {
+                    if (navigator.audioSession && typeof navigator.audioSession.type === "string") {
+                        const target = enable ? "playback" : "play-and-record";
+                        if (navigator.audioSession.type !== target) {
+                            navigator.audioSession.type = target;
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            function resetNativeMicRingState() {
+                nativeMicNextPlayTime = 0;
+                nativeMicPool = [];
+            }
+
+            function getOrCreateSharedAudioContext() {
+                if (!AudioCtxCtor) return null;
+                if (nativeMicCtx && nativeMicCtx.state !== "closed") {
+                    return nativeMicCtx;
+                }
+                try {
+                    nativeMicCtx = new AudioCtxCtor({ sampleRate: 48000 });
+                } catch (_) {
+                    try { nativeMicCtx = new AudioCtxCtor(); } catch (__) { return null; }
+                }
+                nativeMicCtx.__landerNativeMicCtx = true;
+                return nativeMicCtx;
+            }
+
+            function acquireNativeMicBuffer(ctx, count, inSr, now) {
+                for (let i = 0; i < nativeMicPool.length; i++) {
+                    const slot = nativeMicPool[i];
+                    if (slot.ctx === ctx && slot.count === count && slot.sr === inSr && slot.busyUntil <= now) {
+                        return slot;
+                    }
+                }
+                if (nativeMicPool.length > 24) {
+                    nativeMicPool.shift();
+                }
+                const buf = ctx.createBuffer(1, count, inSr);
+                const slot = { ctx: ctx, count: count, sr: inSr, buf: buf, busyUntil: 0 };
+                nativeMicPool.push(slot);
+                return slot;
+            }
+
+            window.__landerCreateNativeMicNode = function (ctx) {
+                if (!ctx || ctx.state === "closed") return null;
+                if (nativeMicBusHolder && nativeMicBusHolder.ctx === ctx && nativeMicBusHolder.bus) {
+                    return nativeMicBusHolder.bus;
+                }
+                try {
+                    const bus = ctx.createGain();
+                    bus.channelCount = 2;
+                    bus.channelCountMode = "explicit";
+                    bus.channelInterpretation = "speakers";
+                    bus.gain.value = 1.0;
+                    nativeMicBusHolder = { ctx: ctx, bus: bus };
+                    nativeMicNextPlayTime = 0;
+                    return bus;
+                } catch (_) {
+                    return null;
+                }
+            };
+
+            window.__landerPushNativeMicPCM = function (b64, srcSampleRate) {
+                if (!nativeMicRunning || !b64) return;
+                nativeMicPacketCount++;
+                const activeCtx = (nativeMicBusHolder && nativeMicBusHolder.ctx && nativeMicBusHolder.ctx.state !== "closed")
+                    ? nativeMicBusHolder.ctx
+                    : nativeMicCtx;
+                if (!activeCtx || activeCtx.state === "closed") return;
+                if (activeCtx.state !== "running") {
+                    try { activeCtx.resume().catch(function () {}); } catch (_) {}
+                }
+                if (!nativeMicBusHolder || nativeMicBusHolder.ctx !== activeCtx) {
+                    window.__landerCreateNativeMicNode(activeCtx);
+                }
+                if (!nativeMicBusHolder || !nativeMicBusHolder.bus) return;
+                try {
+                    const bin = atob(b64);
+                    const len = bin.length;
+                    const count = len >> 1;
+                    if (count <= 0) return;
+                    const inSr = (typeof srcSampleRate === "number" && srcSampleRate >= 8000 && srcSampleRate <= 96000)
+                        ? srcSampleRate
+                        : (activeCtx.sampleRate || 48000);
+                    const now = activeCtx.currentTime || 0;
+                    const poolSlot = acquireNativeMicBuffer(activeCtx, count, inSr, now);
+                    const buf = poolSlot.buf;
+                    const ch0 = buf.getChannelData(0);
+                    for (let i = 0; i < count; i++) {
+                        const lo = bin.charCodeAt(i * 2);
+                        const hi = bin.charCodeAt(i * 2 + 1);
+                        let s = (hi << 8) | lo;
+                        if (s >= 32768) s -= 65536;
+                        ch0[i] = s / 32768.0;
+                    }
+                    const src = activeCtx.createBufferSource();
+                    src.buffer = buf;
+                    src.connect(nativeMicBusHolder.bus);
+                    if (!Number.isFinite(nativeMicNextPlayTime) || nativeMicNextPlayTime < now + 0.010) {
+                        nativeMicNextPlayTime = now + 0.032;
+                    } else if (nativeMicNextPlayTime > now + 0.260) {
+                        nativeMicNextPlayTime = now + 0.055;
+                    }
+                    const startAt = nativeMicNextPlayTime;
+                    nativeMicNextPlayTime = startAt + buf.duration;
+                    poolSlot.busyUntil = startAt + buf.duration + 0.04;
+                    src.onended = function () {
+                        src.onended = null;
                         try {
-                            if (constraints && constraints.audio && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.whatsappNative) {
-                                window.webkit.messageHandlers.whatsappNative.postMessage({ type: "audioCaptureStart" });
-                            }
+                            src.disconnect();
+                            src.buffer = null;
                         } catch (_) {}
-                        return rawGUM(constraints);
                     };
+                    src.start(startAt);
+                    nativeMicScheduledCount++;
+                } catch (_) {}
+            };
+
+            function stopNativeMicBridge() {
+                nativeMicRunning = false;
+                resetNativeMicRingState();
+                enforceA2DPPlaybackSession(false);
+                postNative({ type: "stopNativeMic" });
+            }
+
+            window.__landerOnNativeMicFailed = function () {
+                nativeMicFallbackUntil = Date.now() + 6000;
+                stopNativeMicBridge();
+            };
+
+            window.__landerUpdateAudioRoute = function (nextCfg) {
+                if (!nextCfg || typeof nextCfg !== "object") return;
+                const prev = window.__landerAudioRouteConfig || {};
+                const merged = Object.assign({}, prev, nextCfg);
+                window.__landerAudioRouteConfig = merged;
+                const wantsSplit = merged.bluetoothConnected === true
+                    && merged.inputRoute !== "bluetoothHFP"
+                    && merged.outputRoute !== "speaker"
+                    && merged.outputRoute !== "receiver";
+                if (!wantsSplit && nativeMicRunning) {
+                    stopNativeMicBridge();
+                } else if (wantsSplit) {
+                    enforceA2DPPlaybackSession(true);
+                }
+            };
+
+            function acquireNativeBuiltInMicStream() {
+                const ctx = getOrCreateSharedAudioContext();
+                if (!ctx) return null;
+                try {
+                    enforceA2DPPlaybackSession(true);
+                    const existingTrack = nativeMicDest && nativeMicDest.stream && nativeMicDest.stream.getAudioTracks
+                        ? nativeMicDest.stream.getAudioTracks()[0]
+                        : null;
+                    const needRebuild = !nativeMicCtx || nativeMicCtx.state === "closed"
+                        || !nativeMicDest || !nativeMicVolGain
+                        || !existingTrack || existingTrack.readyState === "ended";
+                    if (needRebuild) {
+                        nativeMicCtx = ctx;
+                        if (nativeMicDirectTap) {
+                            try { nativeMicDirectTap.disconnect(); } catch (_) {}
+                            nativeMicDirectTap = null;
+                        }
+                        if (nativeMicVolGain) {
+                            try { nativeMicVolGain.disconnect(); } catch (_) {}
+                            nativeMicVolGain = null;
+                        }
+                        nativeMicDest = nativeMicCtx.createMediaStreamDestination();
+                        nativeMicDest.channelCount = 2;
+                        nativeMicDest.channelCountMode = "explicit";
+                        nativeMicDest.channelInterpretation = "speakers";
+                        nativeMicVolGain = nativeMicCtx.createGain();
+                        nativeMicVolGain.channelCount = 2;
+                        nativeMicVolGain.channelCountMode = "explicit";
+                        nativeMicVolGain.channelInterpretation = "speakers";
+                        nativeMicVolGain.gain.value = 1.0;
+                        nativeMicDirectTap = window.__landerCreateNativeMicNode(nativeMicCtx);
+                        if (nativeMicDirectTap) {
+                            nativeMicDirectTap.connect(nativeMicVolGain);
+                        }
+                        nativeMicVolGain.connect(nativeMicDest);
+                    }
+                    if (nativeMicCtx.state !== "running") {
+                        nativeMicCtx.resume().catch(function () {});
+                        setTimeout(function () {
+                            try {
+                                if (nativeMicCtx && nativeMicCtx.state !== "running" && nativeMicCtx.state !== "closed") {
+                                    nativeMicCtx.resume().catch(function () {});
+                                }
+                            } catch (_) {}
+                        }, 180);
+                    }
+                    nativeMicRunning = true;
+                    nativeMicPacketCount = 0;
+                    resetNativeMicRingState();
+                    postNative({ type: "startNativeMic" });
+                    const outStream = nativeMicDest.stream;
+                    const track = outStream && outStream.getAudioTracks && outStream.getAudioTracks()[0];
+                    if (!track) return null;
+                    outStream.__landerIsNativeMicStream = true;
+                    return outStream;
+                } catch (_) {
+                    return null;
+                }
+            }
+
+            try {
+                if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function" && !navigator.mediaDevices.__landerWaMicBridged) {
+                    navigator.mediaDevices.__landerWaMicBridged = true;
+                    const origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+
+                    async function acquireRawUncappedMedia(constraints) {
+                        const wantsAudio = Boolean(constraints && constraints.audio);
+                        const wantsVideo = Boolean(constraints && constraints.video);
+                        const routeCfg = window.__landerAudioRouteConfig || {
+                            inputRoute: "builtInMic",
+                            outputRoute: "auto",
+                            bluetoothConnected: false
+                        };
+                        const shouldUseNativeBTSplit = wantsAudio
+                            && routeCfg.bluetoothConnected === true
+                            && routeCfg.inputRoute !== "bluetoothHFP"
+                            && routeCfg.outputRoute !== "speaker"
+                            && routeCfg.outputRoute !== "receiver"
+                            && Date.now() >= nativeMicFallbackUntil;
+
+                        if (shouldUseNativeBTSplit) {
+                            const nativeStream = acquireNativeBuiltInMicStream();
+                            if (nativeStream) {
+                                if (wantsVideo) {
+                                    try {
+                                        const vidOnly = await origGUM({ video: constraints.video, audio: false });
+                                        const tracks = nativeStream.getAudioTracks().concat(vidOnly.getVideoTracks());
+                                        const merged = new MediaStream(tracks);
+                                        merged.__landerIsNativeMicStream = true;
+                                        return merged;
+                                    } catch (_) {
+                                        return nativeStream;
+                                    }
+                                }
+                                return nativeStream;
+                            }
+                        }
+
+                        if (wantsAudio) {
+                            const wasPlaybackLocked = Boolean(navigator.audioSession && navigator.audioSession.type === "playback");
+                            if (nativeMicRunning) {
+                                stopNativeMicBridge();
+                            } else {
+                                enforceA2DPPlaybackSession(false);
+                            }
+                            if (wasPlaybackLocked) {
+                                await new Promise(function (r) { setTimeout(r, 80); });
+                            }
+                            postNative({ type: "audioCaptureStart" });
+                        }
+                        return origGUM(constraints);
+                    }
+
+                    window.__landerRawGetUserMedia = acquireRawUncappedMedia;
+                    navigator.mediaDevices.getUserMedia = acquireRawUncappedMedia;
                 }
             } catch (_) {}
 

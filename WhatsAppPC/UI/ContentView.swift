@@ -114,7 +114,8 @@ struct ContentView: View {
             controller.pushVoiceX10Update()
         }
         .onReceive(NotificationCenter.default.publisher(for: .whatsappAudioRouteDidChange)) { _ in
-            WhatsAppVoiceModule.shared.configureSession(route: preferences.audioRoute)
+            WhatsAppVoiceModule.shared.applyUpdatedRoutePreferences()
+            controller.pushAudioRouteUpdate()
         }
         .sheet(isPresented: $showControls) {
             ControlCenterSheet(
@@ -440,7 +441,7 @@ private struct WhatsAppLaunchSplash: View {
                         .font(.system(size: 11, weight: .bold))
                         .tracking(1.6)
                         .foregroundColor(Color(red: 134/255, green: 150/255, blue: 160/255))
-                    Text("WhatsApp PC by lander · v1.0.0")
+                    Text("WhatsApp PC by lander · v1.0.1")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(waGreen.opacity(0.75))
                 }

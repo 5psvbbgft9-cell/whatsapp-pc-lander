@@ -301,16 +301,53 @@ struct ControlCenterSheet: View {
                 .tint(emerald)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Salida de Audio")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(textMuted)
-                Picker("Salida", selection: $preferences.audioRoute) {
-                    ForEach(WhatsAppAudioRoute.allCases) { route in
-                        Text(route.title).tag(route)
+            VStack(alignment: .leading, spacing: 8) {
+                if voiceModule.isBluetoothConnected {
+                    HStack(spacing: 6) {
+                        Image(systemName: voiceModule.isA2DPSplitActive ? "airpodspro" : "wave.3.right")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(voiceModule.isA2DPSplitActive ? waGreen : .orange)
+                        Text(voiceModule.isA2DPSplitActive
+                             ? "A2DP Split Activo: BT Estéreo + Mic iPhone"
+                             : "Bluetooth detectado · Entrada: \(voiceModule.activeInputRouteName)")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(voiceModule.isA2DPSplitActive ? waGreen : .white.opacity(0.9))
+                        Spacer()
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(surfaceBG))
                 }
-                .pickerStyle(.segmented)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("Micrófono (Entrada)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(textMuted)
+                        Spacer()
+                        Text(voiceModule.activeInputRouteName)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(waGreen)
+                    }
+                    Picker("Micrófono", selection: $preferences.audioInputRoute) {
+                        ForEach(WhatsAppAudioInputRoute.allCases) { input in
+                            Text(input.title).tag(input)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Salida de Audio")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(textMuted)
+                    Picker("Salida", selection: $preferences.audioRoute) {
+                        ForEach(WhatsAppAudioRoute.allCases) { route in
+                            Text(route.title).tag(route)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
             }
 
             if !voiceModule.micGranted {

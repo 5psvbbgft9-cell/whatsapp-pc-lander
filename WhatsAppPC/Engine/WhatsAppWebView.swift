@@ -73,6 +73,16 @@ final class WhatsAppWebController: ObservableObject {
         )
     }
 
+    func pushAudioRouteUpdate() {
+        guard let webView = containerView?.webView else { return }
+        let btConnected = WhatsAppVoiceModule.shared.isBluetoothConnected
+        let json = WhatsAppPreferences.shared.audioRouteConfigJSON(bluetoothConnected: btConnected)
+        webView.evaluateJavaScript(
+            "if(typeof window.__landerUpdateAudioRoute==='function'){window.__landerUpdateAudioRoute(\(json));}",
+            completionHandler: nil
+        )
+    }
+
     func evaluateHookJS(_ script: String, completion: (@MainActor (Any?) -> Void)? = nil) {
         guard let webView = containerView?.webView else {
             completion?(nil)
@@ -247,7 +257,10 @@ struct WhatsAppWebView: UIViewRepresentable {
 
         let idScript = WKUserScript(
             source: WhatsAppIdentityScripts.identityBootstrapScript(
-                voiceX10ConfigJSON: WhatsAppPreferences.shared.voiceX10ConfigJSON
+                voiceX10ConfigJSON: WhatsAppPreferences.shared.voiceX10ConfigJSON,
+                audioRouteConfigJSON: WhatsAppPreferences.shared.audioRouteConfigJSON(
+                    bluetoothConnected: WhatsAppVoiceModule.shared.isBluetoothConnected
+                )
             ),
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
@@ -276,6 +289,7 @@ struct WhatsAppWebView: UIViewRepresentable {
         controller.containerView = container
         context.coordinator.mainWebView = webView
         context.coordinator.installLifecycleObservers()
+        context.coordinator.bindNativeMicCallbacks()
 
         container.syncViewport(
             preset: resolutionPreset,
@@ -301,6 +315,11 @@ struct WhatsAppWebView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: WhatsAppContainerView, coordinator: Coordinator) {
         coordinator.teardown()
+        coordinator.resetNativeMicIPC()
+        WhatsAppVoiceModule.shared.onNativeMicPCMChunk = nil
+        WhatsAppVoiceModule.shared.onNativeMicFailed = nil
+        WhatsAppVoiceModule.shared.onBluetoothStateChanged = nil
+        WhatsAppVoiceModule.shared.stopNativeMicCapture(keepDesired: false)
         DiscordNativeAudioStreamer.shared.stopAll()
         let ucc = uiView.webView.configuration.userContentController
         ucc.removeScriptMessageHandler(forName: WhatsAppIdentityScripts.nativeBridgeHandlerName)
@@ -345,6 +364,66 @@ struct WhatsAppWebView: UIViewRepresentable {
         private var crashRecoveryTask: Task<Void, Never>?
         private var pendingForegroundReload: Bool = false
         private var activeDownloads: [ObjectIdentifier: (WKDownload, URL)] = [:]
+        private var nativeMicIPCInFlight: Bool = false
+        private var pendingNativeMicChunk: (b64: String, sr: Double)? = nil
+
+        func resetNativeMicIPC() {
+            nativeMicIPCInFlight = false
+            pendingNativeMicChunk = nil
+        }
+
+        func bindNativeMicCallbacks() {
+            WhatsAppVoiceModule.shared.onNativeMicPCMChunk = { [weak self] base64, sampleRate in
+                Task { @MainActor [weak self] in
+                    self?.enqueueNativeMicPCM(base64: base64, sampleRate: sampleRate)
+                }
+            }
+            WhatsAppVoiceModule.shared.onNativeMicFailed = { [weak self] in
+                guard let self, let wv = self.mainWebView else { return }
+                wv.evaluateJavaScript(
+                    "if(typeof window.__landerOnNativeMicFailed==='function'){window.__landerOnNativeMicFailed();}",
+                    completionHandler: nil
+                )
+            }
+            WhatsAppVoiceModule.shared.onBluetoothStateChanged = { [weak self] _ in
+                self?.controller.pushAudioRouteUpdate()
+            }
+        }
+
+        func enqueueNativeMicPCM(base64: String, sampleRate: Double) {
+            guard mainWebView != nil, !base64.isEmpty else { return }
+            if nativeMicIPCInFlight {
+                pendingNativeMicChunk = (base64, sampleRate)
+                return
+            }
+            dispatchNativeMicPCM(base64: base64, sampleRate: sampleRate)
+        }
+
+        private func dispatchNativeMicPCM(base64: String, sampleRate: Double) {
+            guard let wv = mainWebView else {
+                nativeMicIPCInFlight = false
+                pendingNativeMicChunk = nil
+                return
+            }
+            nativeMicIPCInFlight = true
+            let srInt = max(8000, Int(round(sampleRate)))
+            wv.callAsyncJavaScript(
+                "if(window.__landerPushNativeMicPCM)window.__landerPushNativeMicPCM(b64,sr);",
+                arguments: ["b64": base64, "sr": srInt],
+                in: nil,
+                in: .page
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let next = self.pendingNativeMicChunk {
+                        self.pendingNativeMicChunk = nil
+                        self.dispatchNativeMicPCM(base64: next.b64, sampleRate: next.sr)
+                    } else {
+                        self.nativeMicIPCInFlight = false
+                    }
+                }
+            }
+        }
 
         init(controller: WhatsAppWebController) {
             self.controller = controller
@@ -454,6 +533,8 @@ struct WhatsAppWebView: UIViewRepresentable {
                 }
                 return
             }
+            resetNativeMicIPC()
+            WhatsAppVoiceModule.shared.stopNativeMicCapture(keepDesired: false)
             DiscordNativeAudioStreamer.shared.stopAll()
             URLCache.shared.removeAllCachedResponses()
 
@@ -559,6 +640,11 @@ struct WhatsAppWebView: UIViewRepresentable {
             switch type {
             case "audioCaptureStart":
                 WhatsAppVoiceModule.shared.configureSession(route: WhatsAppPreferences.shared.audioRoute)
+            case "startNativeMic":
+                WhatsAppVoiceModule.shared.startNativeMicCapture()
+            case "stopNativeMic":
+                resetNativeMicIPC()
+                WhatsAppVoiceModule.shared.stopNativeMicCapture(keepDesired: false)
             case "nativeAudioStop":
                 let slot = (body["slot"] as? NSNumber)?.intValue ?? 1
                 DiscordNativeAudioStreamer.shared.stopStreaming(slot: slot)

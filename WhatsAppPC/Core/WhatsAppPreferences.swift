@@ -47,7 +47,6 @@ enum WhatsAppResolutionPreset: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Target logical desktop width in CSS pixels (nil for auto/custom).
     var targetWidth: CGFloat? {
         switch self {
         case .auto, .custom: return nil
@@ -61,18 +60,34 @@ enum WhatsAppResolutionPreset: String, CaseIterable, Identifiable {
     }
 }
 
-enum WhatsAppAudioRoute: String, CaseIterable, Identifiable {
-    case auto = "auto"
-    case speaker = "speaker"
-    case headphones = "headphones"
+enum WhatsAppAudioInputRoute: String, CaseIterable, Identifiable {
+    case builtInMic = "builtInMic"
+    case bluetoothHFP = "bluetoothHFP"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .auto: return "Automático"
+        case .builtInMic: return "Mic iPhone"
+        case .bluetoothHFP: return "Mic Bluetooth"
+        }
+    }
+}
+
+enum WhatsAppAudioRoute: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case bluetoothA2DP = "bluetoothA2DP"
+    case speaker = "speaker"
+    case receiver = "receiver"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .bluetoothA2DP: return "BT Estéreo"
         case .speaker: return "Altavoz"
-        case .headphones: return "Audífonos / BT"
+        case .receiver: return "Auricular"
         }
     }
 }
@@ -96,6 +111,7 @@ final class WhatsAppPreferences: ObservableObject {
         static let voiceX10Gain = "wapc.voiceX10Gain"
         static let voiceX10Overdrive = "wapc.voiceX10Overdrive"
         static let audioRoute = "wapc.audioRoute"
+        static let audioInputRoute = "wapc.audioInputRoute"
         static let keepScreenAwake = "wapc.keepScreenAwake"
     }
 
@@ -194,6 +210,13 @@ final class WhatsAppPreferences: ObservableObject {
         }
     }
 
+    @Published var audioInputRoute: WhatsAppAudioInputRoute {
+        didSet {
+            defaults.set(audioInputRoute.rawValue, forKey: Keys.audioInputRoute)
+            NotificationCenter.default.post(name: .whatsappAudioRouteDidChange, object: nil)
+        }
+    }
+
     @Published var keepScreenAwake: Bool {
         didSet {
             defaults.set(keepScreenAwake, forKey: Keys.keepScreenAwake)
@@ -211,6 +234,19 @@ final class WhatsAppPreferences: ObservableObject {
         guard let data = try? JSONSerialization.data(withJSONObject: obj),
               let str = String(data: data, encoding: .utf8) else {
             return "{\"enabled\":false,\"gain\":1.0,\"overdrive\":false,\"bypassProcessing\":true}"
+        }
+        return str
+    }
+
+    func audioRouteConfigJSON(bluetoothConnected: Bool) -> String {
+        let obj: [String: Any] = [
+            "inputRoute": audioInputRoute.rawValue,
+            "outputRoute": audioRoute.rawValue,
+            "bluetoothConnected": bluetoothConnected
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{\"inputRoute\":\"builtInMic\",\"outputRoute\":\"auto\",\"bluetoothConnected\":false}"
         }
         return str
     }
@@ -239,6 +275,9 @@ final class WhatsAppPreferences: ObservableObject {
 
         let routeRaw = defaults.string(forKey: Keys.audioRoute) ?? WhatsAppAudioRoute.auto.rawValue
         self.audioRoute = WhatsAppAudioRoute(rawValue: routeRaw) ?? .auto
+
+        let inputRaw = defaults.string(forKey: Keys.audioInputRoute) ?? WhatsAppAudioInputRoute.builtInMic.rawValue
+        self.audioInputRoute = WhatsAppAudioInputRoute(rawValue: inputRaw) ?? .builtInMic
 
         let awake = defaults.object(forKey: Keys.keepScreenAwake) as? Bool ?? true
         self.keepScreenAwake = awake
