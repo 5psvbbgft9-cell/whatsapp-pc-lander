@@ -3,6 +3,32 @@ import UIKit
 import WebKit
 import Combine
 
+struct WhatsAppGroupJIDItem: Identifiable, Hashable, Codable, Sendable {
+    let jid: String
+    let name: String
+    let participants: Int
+    let isActive: Bool
+    let pinned: Bool
+    let lastTs: Double
+    let source: String
+
+    var id: String { jid }
+}
+
+struct WhatsAppGroupJIDResult: Sendable {
+    let active: WhatsAppGroupJIDItem?
+    let groups: [WhatsAppGroupJIDItem]
+    let layers: [String]
+    let error: String?
+}
+
+private struct WhatsAppGroupJIDPayload: Decodable {
+    let ok: Bool?
+    let active: WhatsAppGroupJIDItem?
+    let groups: [WhatsAppGroupJIDItem]?
+    let layers: [String]?
+}
+
 @MainActor
 final class WhatsAppWebController: ObservableObject {
     @Published var isLoading: Bool = true
@@ -15,6 +41,8 @@ final class WhatsAppWebController: ObservableObject {
     @Published var diagLogs: [String] = []
 
     weak var containerView: WhatsAppContainerView?
+    private var hasInjectedDeferredHook: Bool = false
+    private var deferredHookTask: Task<Void, Never>? = nil
 
     static let whatsappWebURL = URL(string: "https://web.whatsapp.com/")!
 
@@ -32,8 +60,15 @@ final class WhatsAppWebController: ObservableObject {
         )
     }
 
+    func resetDeferredHookState() {
+        deferredHookTask?.cancel()
+        deferredHookTask = nil
+        hasInjectedDeferredHook = false
+    }
+
     func reload() {
         guard let webView = containerView?.webView else { return }
+        resetDeferredHookState()
         loadError = nil
         isLoading = true
         var req = URLRequest(url: Self.whatsappWebURL)
@@ -124,6 +159,76 @@ final class WhatsAppWebController: ObservableObject {
             in: .page,
             completionHandler: nil
         )
+    }
+
+    func ensureDeferredHookInjected(immediate: Bool = false) {
+        guard WhatsAppPreferences.shared.hookEnabled else { return }
+        guard !hasInjectedDeferredHook else { return }
+        guard containerView?.webView != nil else { return }
+
+        deferredHookTask?.cancel()
+        deferredHookTask = Task { @MainActor [weak self] in
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            guard !Task.isCancelled, let self, !self.hasInjectedDeferredHook else { return }
+            guard let webView = self.containerView?.webView else { return }
+
+            let hookJS: String? = await Task.detached(priority: .userInitiated) {
+                WhatsAppIdentityScripts.deferredHookBootstrapJS()
+            }.value
+
+            guard !Task.isCancelled, let script = hookJS, !self.hasInjectedDeferredHook else { return }
+            self.hasInjectedDeferredHook = true
+            webView.evaluateJavaScript(script, completionHandler: nil)
+        }
+    }
+
+    func fetchGroupJIDs() async -> WhatsAppGroupJIDResult {
+        guard let webView = containerView?.webView else {
+            return WhatsAppGroupJIDResult(
+                active: nil,
+                groups: [],
+                layers: [],
+                error: "WhatsApp Web aún no está listo."
+            )
+        }
+        let js = """
+        return (typeof window.__landerExtractGroupJIDs === "function")
+            ? await window.__landerExtractGroupJIDs()
+            : JSON.stringify({ ok: false, active: null, groups: [], layers: [] });
+        """
+        do {
+            let rawResult = try await webView.callAsyncJavaScript(
+                js,
+                arguments: [:],
+                in: nil,
+                in: .page
+            )
+            guard let jsonStr = rawResult as? String,
+                  let data = jsonStr.data(using: .utf8) else {
+                return WhatsAppGroupJIDResult(
+                    active: nil,
+                    groups: [],
+                    layers: [],
+                    error: "No se recibió respuesta del extractor."
+                )
+            }
+            let payload = try JSONDecoder().decode(WhatsAppGroupJIDPayload.self, from: data)
+            return WhatsAppGroupJIDResult(
+                active: payload.active,
+                groups: payload.groups ?? [],
+                layers: payload.layers ?? [],
+                error: nil
+            )
+        } catch {
+            return WhatsAppGroupJIDResult(
+                active: nil,
+                groups: [],
+                layers: [],
+                error: error.localizedDescription
+            )
+        }
     }
 
     func dismissPopup() {
@@ -351,6 +456,7 @@ struct WhatsAppWebView: UIViewRepresentable {
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        config.suppressesIncrementalRendering = false
         config.defaultWebpagePreferences.preferredContentMode = .desktop
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.preferences.isFraudulentWebsiteWarningEnabled = false
@@ -375,9 +481,7 @@ struct WhatsAppWebView: UIViewRepresentable {
         )
         ucc.addUserScript(idScript)
 
-        if hookEnabled, let hookScript = WhatsAppIdentityScripts.hookEngineUserScript() {
-            ucc.addUserScript(hookScript)
-        }
+        // Audio Hook (708 KB) is deferred until post-paint (didFinish) or instant HOOK tap so cold boot stays instant.
         config.userContentController = ucc
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -609,6 +713,14 @@ struct WhatsAppWebView: UIViewRepresentable {
             decisionHandler(.allow, preferences)
         }
 
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            guard webView === mainWebView else { return }
+            controller.resetDeferredHookState()
+            controller.loadError = nil
+            controller.isLoading = false
+            controller.applyViewport()
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard webView === mainWebView else { return }
             controller.loadError = nil
@@ -616,6 +728,9 @@ struct WhatsAppWebView: UIViewRepresentable {
             controller.applyViewport()
             controller.pushVoiceX10Update()
             controller.pushAudioRouteUpdate()
+            if WhatsAppPreferences.shared.hookEnabled {
+                controller.ensureDeferredHookInjected(immediate: false)
+            }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -643,6 +758,7 @@ struct WhatsAppWebView: UIViewRepresentable {
                 }
                 return
             }
+            controller.resetDeferredHookState()
             resetNativeMicIPC()
             WhatsAppVoiceModule.shared.stopNativeMicCapture(keepDesired: false)
             DiscordNativeAudioStreamer.shared.stopAll()

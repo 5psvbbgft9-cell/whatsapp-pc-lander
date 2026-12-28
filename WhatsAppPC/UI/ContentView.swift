@@ -19,6 +19,13 @@ struct ContentView: View {
     @State private var isDraggingPill: Bool = false
 
     @State private var stealthHookRectBox = StealthRectBox()
+    @State private var showGroupJIDSheet: Bool = false
+    @State private var jidToastMessage: String? = nil
+    @State private var jidToastTask: Task<Void, Never>? = nil
+    @State private var activeGroupJID: WhatsAppGroupJIDItem? = nil
+    @State private var groupJIDList: [WhatsAppGroupJIDItem] = []
+    @State private var isLoadingGroupJIDs: Bool = false
+    @State private var groupJIDError: String? = nil
 
     private let bgDark = Color(red: 11/255, green: 20/255, blue: 26/255)
     private let cardBG = Color(red: 17/255, green: 27/255, blue: 33/255)
@@ -95,6 +102,37 @@ struct ContentView: View {
                 .ignoresSafeArea()
                 .zIndex(6000)
             }
+
+            // Floating confirmation toast when a Group JID is copied
+            if let toast = jidToastMessage {
+                VStack {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(waGreen)
+                        Text(toast)
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(
+                        Capsule()
+                            .fill(cardBG.opacity(0.96))
+                            .overlay(
+                                Capsule().stroke(waGreen.opacity(0.65), lineWidth: 1)
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 10, x: 0, y: 4)
+                    .padding(.top, 56)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(7000)
+            }
         }
         .statusBarHidden(false)
         .onAppear {
@@ -106,6 +144,7 @@ struct ContentView: View {
         .onChange(of: preferences.hookVisible) { _, newValue in
             if newValue {
                 hasMountedHook = true
+                controller.ensureDeferredHookInjected(immediate: true)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .whatsappViewportDidChange)) { _ in
@@ -126,8 +165,32 @@ struct ContentView: View {
                     hasMountedHook = false
                     webViewRevision += 1
                 },
+                onOpenGroupJID: {
+                    triggerGroupJIDExtraction(autoCopyActive: true, openSheet: true)
+                },
                 onClose: {
                     showControls = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showGroupJIDSheet) {
+            GroupJIDExtractorSheet(
+                activeGroup: activeGroupJID,
+                groups: groupJIDList,
+                isLoading: isLoadingGroupJIDs,
+                errorMessage: groupJIDError,
+                onRefresh: {
+                    triggerGroupJIDExtraction(autoCopyActive: false, openSheet: false)
+                },
+                onCopyJID: { item in
+                    UIPasteboard.general.string = item.jid
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    showJIDToast("JID copiado: \(item.jid)")
+                },
+                onClose: {
+                    showGroupJIDSheet = false
                 }
             )
             .presentationDetents([.medium, .large])
@@ -182,6 +245,8 @@ struct ContentView: View {
                         if !preferences.hookEnabled {
                             preferences.hookEnabled = true
                             webViewRevision += 1
+                        } else {
+                            controller.ensureDeferredHookInjected(immediate: true)
                         }
                         preferences.hookVisible.toggle()
                     } label: {
@@ -196,6 +261,27 @@ struct ContentView: View {
                         .padding(.vertical, 6)
                         .background(
                             Capsule().fill(preferences.hookVisible ? waGreen : surfaceBG)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    // 1-Tap Group JID Extractor
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        showQuickResBar = false
+                        triggerGroupJIDExtraction(autoCopyActive: true, openSheet: true)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "number")
+                                .font(.system(size: 11, weight: .heavy))
+                            Text("JID")
+                                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        }
+                        .foregroundColor(showGroupJIDSheet ? .black : waGreen)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule().fill(showGroupJIDSheet ? waGreen : surfaceBG)
                         )
                     }
                     .buttonStyle(.plain)
@@ -385,6 +471,41 @@ struct ContentView: View {
         .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 6)
     }
 
+    // MARK: - Group JID Extraction Helpers
+    private func showJIDToast(_ message: String) {
+        jidToastTask?.cancel()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            jidToastMessage = message
+        }
+        jidToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                jidToastMessage = nil
+            }
+        }
+    }
+
+    private func triggerGroupJIDExtraction(autoCopyActive: Bool, openSheet: Bool) {
+        isLoadingGroupJIDs = true
+        groupJIDError = nil
+        if openSheet {
+            showGroupJIDSheet = true
+        }
+        Task { @MainActor in
+            let result = await controller.fetchGroupJIDs()
+            activeGroupJID = result.active
+            groupJIDList = result.groups
+            groupJIDError = result.error
+            isLoadingGroupJIDs = false
+            if autoCopyActive, let active = result.active {
+                UIPasteboard.general.string = active.jid
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                showJIDToast("JID copiado: \(active.jid)")
+            }
+        }
+    }
+
     // MARK: - Error Overlay
     private func errorOverlay(message: String) -> some View {
         ZStack {
@@ -442,7 +563,7 @@ private struct WhatsAppLaunchSplash: View {
                         .font(.system(size: 11, weight: .bold))
                         .tracking(1.6)
                         .foregroundColor(Color(red: 134/255, green: 150/255, blue: 160/255))
-                    Text("WhatsApp PC by lander · v1.0.4")
+                    Text("WhatsApp PC by lander · v1.1.0")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(waGreen.opacity(0.75))
                 }
@@ -453,5 +574,300 @@ private struct WhatsAppLaunchSplash: View {
                 pulse = true
             }
         }
+    }
+}
+
+
+// MARK: - Native Group JID Extractor Sheet
+private struct GroupJIDExtractorSheet: View {
+    let activeGroup: WhatsAppGroupJIDItem?
+    let groups: [WhatsAppGroupJIDItem]
+    let isLoading: Bool
+    let errorMessage: String?
+    let onRefresh: () -> Void
+    let onCopyJID: (WhatsAppGroupJIDItem) -> Void
+    let onClose: () -> Void
+
+    @State private var searchText: String = ""
+    @State private var copiedJID: String? = nil
+
+    private let bgDark = Color(red: 11/255, green: 20/255, blue: 26/255)
+    private let cardBG = Color(red: 17/255, green: 27/255, blue: 33/255)
+    private let surfaceBG = Color(red: 32/255, green: 44/255, blue: 51/255)
+    private let emerald = Color(red: 0/255, green: 168/255, blue: 132/255)
+    private let waGreen = Color(red: 37/255, green: 211/255, blue: 102/255)
+    private let textMuted = Color(red: 134/255, green: 150/255, blue: 160/255)
+
+    private var filteredGroups: [WhatsAppGroupJIDItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return groups }
+        return groups.filter {
+            $0.name.lowercased().contains(q) || $0.jid.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 12) {
+                if let active = activeGroup {
+                    activeGroupBanner(active)
+                }
+
+                // Search bar
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(textMuted)
+                    TextField("Buscar grupo o @g.us...", text: $searchText)
+                        .font(.system(size: 14))
+                        .foregroundColor(.white)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundColor(textMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(surfaceBG)
+                )
+                .padding(.horizontal, 16)
+
+                if isLoading && groups.isEmpty {
+                    Spacer()
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(waGreen)
+                            .scaleEffect(1.15)
+                        Text("Leyendo grupos de WhatsApp...")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(textMuted)
+                    }
+                    Spacer()
+                } else if let err = errorMessage, groups.isEmpty {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 28))
+                            .foregroundColor(.orange)
+                        Text(err)
+                            .font(.system(size: 13))
+                            .foregroundColor(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                        Button("Reintentar", action: onRefresh)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(waGreen))
+                    }
+                    Spacer()
+                } else if filteredGroups.isEmpty {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Image(systemName: "person.3.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(textMuted)
+                        Text(groups.isEmpty
+                             ? "Aún no se detectan grupos cargados"
+                             : "Sin coincidencias para \"\(searchText)\"")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                        Text(groups.isEmpty
+                             ? "Abre un grupo o espera a que WhatsApp termine de sincronizar tus chats y pulsa Actualizar."
+                             : "Prueba con otro nombre o parte del número @g.us.")
+                            .font(.system(size: 12))
+                            .foregroundColor(textMuted)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            HStack {
+                                Text("\(filteredGroups.count) \(filteredGroups.count == 1 ? "GRUPO" : "GRUPOS") DETECTADOS")
+                                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                    .foregroundColor(textMuted)
+                                Spacer()
+                                Text("Toca para copiar JID")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(waGreen.opacity(0.85))
+                            }
+                            .padding(.horizontal, 4)
+
+                            ForEach(filteredGroups) { item in
+                                groupRow(item)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 18)
+                    }
+                }
+            }
+            .padding(.top, 10)
+            .background(bgDark.ignoresSafeArea())
+            .navigationTitle("Extractor de JID")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onRefresh()
+                    } label: {
+                        if isLoading {
+                            ProgressView()
+                                .tint(waGreen)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(waGreen)
+                        }
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Listo") {
+                        onClose()
+                    }
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(waGreen)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func triggerCopy(_ item: WhatsAppGroupJIDItem) {
+        onCopyJID(item)
+        withAnimation(.easeInOut(duration: 0.16)) {
+            copiedJID = item.jid
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedJID == item.jid {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    copiedJID = nil
+                }
+            }
+        }
+    }
+
+    private func activeGroupBanner(_ item: WhatsAppGroupJIDItem) -> some View {
+        let isCopied = (copiedJID == item.jid)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("GRUPO ABIERTO AHORA")
+                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                    .foregroundColor(waGreen)
+                Spacer()
+                if item.participants > 0 {
+                    Text("\(item.participants) miembros")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(textMuted)
+                }
+            }
+
+            Text(item.name)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+
+            HStack(spacing: 8) {
+                Text(item.jid)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(waGreen)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                Spacer()
+                Button {
+                    triggerCopy(item)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc.fill")
+                            .font(.system(size: 11, weight: .bold))
+                        Text(isCopied ? "Copiado" : "Copiar")
+                            .font(.system(size: 11, weight: .heavy))
+                    }
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(waGreen))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(cardBG)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(waGreen.opacity(0.6), lineWidth: 1)
+                )
+        )
+        .padding(.horizontal, 16)
+    }
+
+    private func groupRow(_ item: WhatsAppGroupJIDItem) -> some View {
+        let isCopied = (copiedJID == item.jid)
+        return Button {
+            triggerCopy(item)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        if item.isActive {
+                            Circle()
+                                .fill(waGreen)
+                                .frame(width: 7, height: 7)
+                        }
+                        Text(item.name)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        if item.participants > 0 {
+                            Text("\(item.participants)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(textMuted)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(surfaceBG))
+                        }
+                    }
+                    Text(item.jid)
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(isCopied ? waGreen : textMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer()
+
+                Image(systemName: isCopied ? "checkmark.circle.fill" : "doc.on.doc")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(isCopied ? waGreen : emerald)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(cardBG)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(isCopied ? waGreen.opacity(0.75) : Color.white.opacity(0.06), lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
     }
 }

@@ -992,10 +992,33 @@ for(var i=0;i<n;i++){
 }
 return c;
 },
+_neededWorkletMap:function(){
+var m={};
+try{
+var p=P;if(!p)return m;
+if(Math.abs(p.micPitch||0)>0.05)m.pitch=true;
+if((p.autotune||0)>0.01)m.autotune=true;
+if((p.rrnoise||0)>0.01)m.rnnoise=true;
+if(p.antiOvertalk||p.preset2Active||p.useMichSet){m.clipper=true;m['stereo-max']=true;}
+if(Object.keys(m).length>0)m['force-2ch']=true;
+}catch(_){}
+return m;
+},
+_hasLoadedNeededWorklets:function(){
+var need=this._neededWorkletMap();
+var keys=Object.keys(need);
+for(var i=0;i<keys.length;i++){
+if(this._workletStatus[keys[i]]!==true)return false;
+}
+return true;
+},
 loadWorklets:function(ctx){
 var self=this;
-if(this._workletsLoaded)return Promise.resolve();
-if(!ctx.audioWorklet){this._workletsLoaded=true;return Promise.resolve();}
+if(!ctx||!ctx.audioWorklet){this._workletsLoaded=true;return Promise.resolve();}
+var need=this._neededWorkletMap();
+var defs=[['force-2ch',WK_FORCE],['pitch',WK_PITCH],['autotune',WK_AT],['clipper',WK_CLIP],['rnnoise',WK_RN],['stereo-max',WK_MAX]];
+var pending=defs.filter(function(d){return need[d[0]]&&self._workletStatus[d[0]]!==true;});
+if(pending.length===0){this._workletsLoaded=true;return Promise.resolve();}
 var tryAdd=function(fn,name){
 try{
 var src='('+fn.toString()+')();';
@@ -1008,10 +1031,13 @@ return ctx.audioWorklet.addModule(dataUrl).then(function(){self._workletStatus[n
 });
 }catch(e){self._workletStatus[name]=false;yexErr('worklet '+name,e);return Promise.resolve(false);}
 };
-var wlChain=tryAdd(WK_FORCE,'force-2ch').then(function(){return tryAdd(WK_PITCH,'pitch');}).then(function(){return tryAdd(WK_AT,'autotune');}).then(function(){return tryAdd(WK_CLIP,'clipper');}).then(function(){return tryAdd(WK_RN,'rnnoise');}).then(function(){return tryAdd(WK_MAX,'stereo-max');}).then(function(){self._workletsLoaded=true;});
-return Promise.race([wlChain,new Promise(function(resolve){setTimeout(function(){self._workletsLoaded=true;resolve();},1500);})]);
+var wlAll=Promise.all(pending.map(function(d){return tryAdd(d[1],d[0]);})).then(function(){self._workletsLoaded=true;});
+return Promise.race([wlAll,new Promise(function(resolve){setTimeout(function(){self._workletsLoaded=true;resolve();},1500);})]);
 },
 createNode:function(ctx,name){
+var keyMap={'pitch-processor':'pitch','autotune-processor':'autotune','hybrid-clip-processor':'clipper','rnnoise-processor':'rnnoise','stereo-max':'stereo-max','force-2ch':'force-2ch'};
+var k=keyMap[name];
+if(k&&this._workletStatus&&this._workletStatus[k]!==true){var gb=ctx.createGain();gb.channelCount=2;gb.channelCountMode='explicit';gb.channelInterpretation='speakers';return gb;}
 try{return new AudioWorkletNode(ctx,name,{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[2],channelCount:2,channelCountMode:'explicit',channelInterpretation:'speakers'});}
 catch(e){yexWarn('createNode fallback:',name,e);var g=ctx.createGain();g.channelCount=2;g.channelCountMode='explicit';g.channelInterpretation='speakers';return g;}
 },
@@ -1978,6 +2004,7 @@ build:function(stream,forceFull){
     }
     window.__landerSharedAudioCtx=this.engineCtx;
     this._workletsLoaded=false;
+    this._workletStatus={};
     this.engineCtx.__yexEngineCtx=true;
     window.DiscordContext=this.engineCtx;
   }
@@ -2414,7 +2441,7 @@ if(!this._dspEngaged){
 var b=window.BienNodes;
 if(!b||!b.n_gain)return;
 if(this.engineCtx&&this.engineCtx.state!=='running')this.engineCtx.resume().catch(function(){});if(this._isFastBus||b._isFastBus){if(this._needsFullDSP()){this._upgradeFromFastBus();return;}this._applyX10ToFastBus();return;}
-if(!this._fullBuiltWithWorklets&&this._needsAudioWorklets()&&!this._upgradingDSP&&this._rawStream){
+if((!this._fullBuiltWithWorklets||!this._hasLoadedNeededWorklets())&&this._needsAudioWorklets()&&!this._upgradingDSP&&this._rawStream){
   this._isFastBus=true;
   this._upgradeFromFastBus();
   return;

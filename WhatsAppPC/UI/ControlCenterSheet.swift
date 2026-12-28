@@ -6,6 +6,7 @@ struct ControlCenterSheet: View {
     @ObservedObject var controller: WhatsAppWebController
     @ObservedObject var voiceModule = WhatsAppVoiceModule.shared
     let onRequireWebViewReload: () -> Void
+    let onOpenGroupJID: () -> Void
     let onClose: () -> Void
 
     @State private var confirmResetSession: Bool = false
@@ -23,6 +24,7 @@ struct ControlCenterSheet: View {
         NavigationView {
             ScrollView {
                 VStack(spacing: 14) {
+                    groupJIDSection
                     hookSection
                     resolutionSection
                     audioSection
@@ -54,6 +56,42 @@ struct ControlCenterSheet: View {
         } message: {
             Text("Se borrarán las cookies de WhatsApp Web y volverá a mostrar el código QR para vincular tu dispositivo.")
         }
+    }
+
+    // MARK: - Group JID Extractor Section
+    private var groupJIDSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader(title: "Extractor de JID de Grupos", badge: "3 CAPAS · @g.us")
+
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                onClose()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    onOpenGroupJID()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "number.circle.fill")
+                        .font(.system(size: 16, weight: .bold))
+                    Text("Sacar JID del Grupo / Ver Todos")
+                        .font(.system(size: 14, weight: .bold))
+                }
+                .foregroundColor(.black)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(waGreen)
+                )
+            }
+            .buttonStyle(.plain)
+
+            Text("Copia al instante el JID (@g.us) del grupo abierto y lista todos tus grupos desde DOM, Store e IndexedDB.")
+                .font(.system(size: 11))
+                .foregroundColor(textMuted)
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(cardBG))
     }
 
     // MARK: - Hook Section

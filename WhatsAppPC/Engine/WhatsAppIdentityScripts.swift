@@ -627,6 +627,29 @@ enum WhatsAppIdentityScripts {
                 }
             } catch (_) {}
 
+            // 5.5) Instant DNS/TLS Preconnect for WhatsApp CDN & media hosts
+            function injectFastPreconnect() {
+                try {
+                    const head = document.head || document.documentElement;
+                    if (!head || document.getElementById("lander-wa-pc-preconnect")) return;
+                    const origins = [
+                        "https://web.whatsapp.com",
+                        "https://static.whatsapp.net",
+                        "https://mmg.whatsapp.net",
+                        "https://media.whatsapp.net"
+                    ];
+                    for (let i = 0; i < origins.length; i++) {
+                        const l = document.createElement("link");
+                        if (i === 0) l.id = "lander-wa-pc-preconnect";
+                        l.rel = "preconnect";
+                        l.href = origins[i];
+                        l.crossOrigin = "anonymous";
+                        head.appendChild(l);
+                    }
+                } catch (_) {}
+            }
+            injectFastPreconnect();
+
             function injectWhatsAppDesktopCSS() {
                 enforceViewportLock();
                 try {
@@ -637,6 +660,8 @@ enum WhatsAppIdentityScripts {
                         "html, body { position: fixed !important; inset: 0 !important; width: 100% !important; height: 100% !important; min-width: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; overscroll-behavior: none !important; touch-action: manipulation !important; background-color: #0b141a !important; -webkit-text-size-adjust: 100% !important; }",
                         "#app { width: 100% !important; height: 100% !important; min-width: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; background-color: #0b141a !important; }",
                         "#app > div, .app-wrapper-web, .two, .three { max-width: none !important; width: 100% !important; height: 100% !important; top: 0 !important; margin: 0 !important; border-radius: 0 !important; box-shadow: none !important; }",
+                        "#pane-side, #main [role='application'] { -webkit-overflow-scrolling: touch !important; }",
+                        "#pane-side [role='listitem'], #main [role='row'] { contain: layout style !important; }",
                         "::-webkit-scrollbar { width: 6px !important; height: 6px !important; }",
                         "::-webkit-scrollbar-thumb { background: rgba(134, 150, 160, 0.32) !important; border-radius: 3px !important; }",
                         "::-webkit-scrollbar-track { background: transparent !important; }",
@@ -646,30 +671,415 @@ enum WhatsAppIdentityScripts {
                 } catch (_) {}
             }
             injectWhatsAppDesktopCSS();
+            let vpQueued = false;
+            function scheduleViewportLock() {
+                if (vpQueued) return;
+                vpQueued = true;
+                setTimeout(function () {
+                    vpQueued = false;
+                    enforceViewportLock();
+                }, 120);
+            }
             if (document.readyState === "loading") {
                 document.addEventListener("DOMContentLoaded", function () {
+                    injectFastPreconnect();
                     injectWhatsAppDesktopCSS();
                     try {
                         if (document.head && typeof MutationObserver !== "undefined") {
-                            new MutationObserver(enforceViewportLock).observe(document.head, { childList: true, subtree: true, attributes: true });
+                            // Only watch direct childList mutations on <head> (never subtree+attributes!) to avoid scroll lag
+                            new MutationObserver(scheduleViewportLock).observe(document.head, { childList: true });
                         }
                     } catch (_) {}
                 }, { once: true });
             }
+
+            // 6) 3-Layer Zero-Fail WhatsApp Group JID Extractor (DOM/Fiber + WAWeb Store + IndexedDB model-storage)
+            window.__landerExtractGroupJIDs = async function () {
+                const JID_EXACT_RE = /^\\d{8,24}(?:-\\d{5,16})?@g\\.us$/;
+                const JID_INLINE_RE = /(\\d{8,24}(?:-\\d{5,16})?@g\\.us)/;
+                const groupMap = new Map();
+                const layers = [];
+                let activeJid = null;
+                let activeSource = "";
+
+                function cleanText(v) {
+                    return typeof v === "string" ? v.replace(/\\s+/g, " ").trim() : "";
+                }
+                function normName(v) {
+                    return cleanText(v).toLowerCase();
+                }
+                function upsertGroup(jid, info) {
+                    if (typeof jid !== "string") return;
+                    const cleanJid = jid.trim();
+                    if (!JID_EXACT_RE.test(cleanJid)) return;
+                    const prev = groupMap.get(cleanJid) || {
+                        jid: cleanJid,
+                        name: "",
+                        participants: 0,
+                        pinned: false,
+                        lastTs: 0,
+                        source: ""
+                    };
+                    const nextName = cleanText(info && info.name);
+                    if (nextName && (!prev.name || prev.name === cleanJid)) {
+                        prev.name = nextName;
+                    }
+                    const nextParts = Number(info && info.participants) || 0;
+                    if (nextParts > prev.participants) prev.participants = nextParts;
+                    if (info && info.pinned) prev.pinned = true;
+                    const nextTs = Number(info && info.lastTs) || 0;
+                    if (nextTs > prev.lastTs) prev.lastTs = nextTs;
+                    if (info && info.source && !prev.source) prev.source = String(info.source);
+                    groupMap.set(cleanJid, prev);
+                }
+
+                function extractJidFromObj(obj, depth, seen) {
+                    if (!obj || depth > 7) return null;
+                    if (typeof obj === "string") {
+                        const m = obj.match(JID_INLINE_RE);
+                        return m ? m[1] : null;
+                    }
+                    if (typeof obj !== "object") return null;
+                    if (seen.has(obj)) return null;
+                    seen.add(obj);
+                    try {
+                        if (typeof obj._serialized === "string" && JID_EXACT_RE.test(obj._serialized)) return obj._serialized;
+                        if (typeof obj.user === "string" && obj.server === "g.us") {
+                            const composed = obj.user + "@g.us";
+                            if (JID_EXACT_RE.test(composed)) return composed;
+                        }
+                        const hotKeys = ["chat", "id", "wid", "chatId", "groupMetadata", "model", "msg", "item", "data", "props", "memoizedProps", "pendingProps"];
+                        for (let i = 0; i < hotKeys.length; i++) {
+                            const k = hotKeys[i];
+                            if (k in obj && obj[k] != null) {
+                                const hit = extractJidFromObj(obj[k], depth + 1, seen);
+                                if (hit) return hit;
+                            }
+                        }
+                    } catch (_) {}
+                    return null;
+                }
+
+                function scanFiberForGroupJid(el) {
+                    if (!el) return null;
+                    try {
+                        const keys = Object.keys(el);
+                        let fiber = null;
+                        for (let i = 0; i < keys.length; i++) {
+                            const k = keys[i];
+                            if (k.startsWith("__reactProps$") || k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
+                                const hit = extractJidFromObj(el[k], 0, new WeakSet());
+                                if (hit) return hit;
+                                if (!fiber && (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"))) {
+                                    fiber = el[k];
+                                }
+                            }
+                        }
+                        let cur = fiber;
+                        let steps = 0;
+                        while (cur && steps < 28) {
+                            const hit = extractJidFromObj(cur.memoizedProps, 0, new WeakSet());
+                            if (hit) return hit;
+                            cur = cur.return;
+                            steps++;
+                        }
+                    } catch (_) {}
+                    return null;
+                }
+
+                // Read currently open #main header title (helps name active group & match fallback)
+                let headerTitle = "";
+                try {
+                    const mainEl = document.querySelector("#main");
+                    if (mainEl) {
+                        const titleEl =
+                            mainEl.querySelector("header span[dir='auto']") ||
+                            mainEl.querySelector("header [title]") ||
+                            mainEl.querySelector("header span");
+                        if (titleEl) {
+                            headerTitle = cleanText(titleEl.getAttribute("title") || titleEl.textContent || "");
+                        }
+
+                        // LAYER 1A: Direct [data-id*="@g.us"] scan inside open chat #main (instant <1ms!)
+                        const dataNodes = mainEl.querySelectorAll("[data-id*='@g.us']");
+                        if (dataNodes && dataNodes.length > 0) {
+                            for (let i = dataNodes.length - 1; i >= Math.max(0, dataNodes.length - 20); i--) {
+                                const attr = dataNodes[i].getAttribute("data-id") || "";
+                                const m = attr.match(JID_INLINE_RE);
+                                if (m) {
+                                    activeJid = m[1];
+                                    activeSource = "dom";
+                                    upsertGroup(activeJid, { name: headerTitle, source: "dom" });
+                                    break;
+                                }
+                            }
+                        }
+
+                        // LAYER 1B: React Fiber inspection on #main & header (works even in empty groups!)
+                        if (!activeJid) {
+                            const probes = [
+                                mainEl,
+                                mainEl.querySelector("header"),
+                                mainEl.querySelector("[role='application']"),
+                                document.querySelector("#pane-side [aria-selected='true']")
+                            ];
+                            for (let p = 0; p < probes.length; p++) {
+                                const hit = scanFiberForGroupJid(probes[p]);
+                                if (hit) {
+                                    activeJid = hit;
+                                    activeSource = "fiber";
+                                    upsertGroup(activeJid, { name: headerTitle, source: "fiber" });
+                                    break;
+                                }
+                            }
+                        }
+                        if (activeJid) layers.push("active-" + activeSource);
+                    }
+                } catch (_) {}
+
+                // LAYER 2: WhatsApp Web internal ChatCollection via window.require (fast, includes all loaded chats)
+                try {
+                    if (typeof window.require === "function") {
+                        const modNames = ["WAWebChatCollection", "WAWebCollections", "WAWebStore"];
+                        let chatCol = null;
+                        for (let i = 0; i < modNames.length; i++) {
+                            try {
+                                const mod = window.require(modNames[i]);
+                                if (!mod) continue;
+                                const candidate = mod.ChatCollection || mod.Chat || mod.default || mod;
+                                if (candidate && typeof candidate.getModelsArray === "function") {
+                                    chatCol = candidate;
+                                    break;
+                                }
+                            } catch (_) {}
+                        }
+                        if (chatCol) {
+                            layers.push("store");
+                            try {
+                                const activeModel = typeof chatCol.getActive === "function" ? chatCol.getActive() : null;
+                                if (activeModel && activeModel.id && typeof activeModel.id._serialized === "string" && JID_EXACT_RE.test(activeModel.id._serialized)) {
+                                    activeJid = activeModel.id._serialized;
+                                    activeSource = activeSource || "store";
+                                }
+                            } catch (_) {}
+                            const models = chatCol.getModelsArray() || [];
+                            for (let i = 0; i < models.length; i++) {
+                                const c = models[i];
+                                if (!c || !c.id) continue;
+                                const jid = typeof c.id._serialized === "string"
+                                    ? c.id._serialized
+                                    : (c.id.user && c.id.server === "g.us" ? (c.id.user + "@g.us") : "");
+                                if (!JID_EXACT_RE.test(jid)) continue;
+                                const gMeta = c.groupMetadata || null;
+                                const parts = gMeta && gMeta.participants
+                                    ? (typeof gMeta.participants.length === "number" ? gMeta.participants.length : (Array.isArray(gMeta.participants._models) ? gMeta.participants._models.length : 0))
+                                    : 0;
+                                const title = cleanText(
+                                    c.formattedTitle ||
+                                    c.name ||
+                                    (gMeta && gMeta.subject) ||
+                                    (c.contact && (c.contact.name || c.contact.formattedName || c.contact.pushname)) ||
+                                    ""
+                                );
+                                upsertGroup(jid, {
+                                    name: title,
+                                    participants: parts,
+                                    pinned: Boolean(c.pin),
+                                    lastTs: Number(c.t || 0),
+                                    source: "store"
+                                });
+                            }
+                        }
+                    }
+                } catch (_) {}
+
+                // LAYER 3: Direct IndexedDB read (model-storage -> chat + group-metadata) — 100% immune to UI/Webpack updates!
+                try {
+                    const idbResult = await new Promise(function (resolve) {
+                        let done = false;
+                        const finish = function (val) {
+                            if (done) return;
+                            done = true;
+                            resolve(val);
+                        };
+                        const timer = setTimeout(function () { finish(null); }, 1500);
+                        try {
+                            if (typeof indexedDB === "undefined") {
+                                clearTimeout(timer);
+                                finish(null);
+                                return;
+                            }
+                            const req = indexedDB.open("model-storage");
+                            req.onupgradeneeded = function () { try { if (req.transaction) req.transaction.abort(); } catch (_) {} };
+                            req.onerror = function () { clearTimeout(timer); finish(null); };
+                            req.onblocked = function () { clearTimeout(timer); finish(null); };
+                            req.onsuccess = function () {
+                                const db = req.result;
+                                if (!db) { clearTimeout(timer); finish(null); return; }
+                                const stores = [];
+                                if (db.objectStoreNames.contains("chat")) stores.push("chat");
+                                if (db.objectStoreNames.contains("group-metadata")) stores.push("group-metadata");
+                                if (!stores.length) {
+                                    try { db.close(); } catch (_) {}
+                                    clearTimeout(timer);
+                                    finish(null);
+                                    return;
+                                }
+                                try {
+                                    const tx = db.transaction(stores, "readonly");
+                                    const out = { chats: [], metas: [] };
+                                    if (stores.indexOf("chat") !== -1) {
+                                        const cReq = tx.objectStore("chat").getAll();
+                                        cReq.onsuccess = function () { out.chats = Array.isArray(cReq.result) ? cReq.result : []; };
+                                    }
+                                    if (stores.indexOf("group-metadata") !== -1) {
+                                        const mReq = tx.objectStore("group-metadata").getAll();
+                                        mReq.onsuccess = function () { out.metas = Array.isArray(mReq.result) ? mReq.result : []; };
+                                    }
+                                    tx.oncomplete = function () {
+                                        try { db.close(); } catch (_) {}
+                                        clearTimeout(timer);
+                                        finish(out);
+                                    };
+                                    tx.onerror = function () {
+                                        try { db.close(); } catch (_) {}
+                                        clearTimeout(timer);
+                                        finish(out);
+                                    };
+                                } catch (_) {
+                                    try { db.close(); } catch (__) {}
+                                    clearTimeout(timer);
+                                    finish(null);
+                                }
+                            };
+                        } catch (_) {
+                            clearTimeout(timer);
+                            finish(null);
+                        }
+                    });
+                    if (idbResult) {
+                        layers.push("indexeddb");
+                        const metas = idbResult.metas || [];
+                        for (let i = 0; i < metas.length; i++) {
+                            const gm = metas[i];
+                            if (!gm) continue;
+                            const gid = typeof gm.id === "string" ? gm.id : (gm.id && gm.id._serialized ? gm.id._serialized : "");
+                            if (!JID_EXACT_RE.test(gid)) continue;
+                            const pCount = Array.isArray(gm.participants) ? gm.participants.length : 0;
+                            upsertGroup(gid, {
+                                name: cleanText(gm.subject || gm.name || ""),
+                                participants: pCount,
+                                source: "indexeddb"
+                            });
+                        }
+                        const chats = idbResult.chats || [];
+                        for (let i = 0; i < chats.length; i++) {
+                            const ch = chats[i];
+                            if (!ch) continue;
+                            const cid = typeof ch.id === "string" ? ch.id : (ch.id && ch.id._serialized ? ch.id._serialized : "");
+                            if (!JID_EXACT_RE.test(cid)) continue;
+                            upsertGroup(cid, {
+                                name: cleanText(ch.name || ch.formattedTitle || ""),
+                                pinned: Boolean(ch.pin),
+                                lastTs: Number(ch.t || 0),
+                                source: "indexeddb"
+                            });
+                        }
+                    }
+                } catch (_) {}
+
+                // Smart fallback: if a group chat is open in #main (headerTitle) and Layer 1/2 missed its JID, match by title!
+                if (!activeJid && headerTitle) {
+                    const targetNorm = normName(headerTitle);
+                    let bestMatch = null;
+                    groupMap.forEach(function (g) {
+                        if (!bestMatch && normName(g.name) === targetNorm) {
+                            bestMatch = g;
+                        }
+                    });
+                    if (bestMatch) {
+                        activeJid = bestMatch.jid;
+                        activeSource = "title-match";
+                    }
+                }
+
+                const list = [];
+                groupMap.forEach(function (g) {
+                    list.push({
+                        jid: g.jid,
+                        name: g.name || "Grupo sin nombre",
+                        participants: g.participants || 0,
+                        isActive: Boolean(activeJid && g.jid === activeJid),
+                        pinned: Boolean(g.pinned),
+                        lastTs: g.lastTs || 0,
+                        source: g.source || "indexeddb"
+                    });
+                });
+                list.sort(function (a, b) {
+                    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+                    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+                    if (b.lastTs !== a.lastTs) return b.lastTs - a.lastTs;
+                    return a.name.localeCompare(b.name);
+                });
+                const activeItem = activeJid ? (list.find(function (x) { return x.jid === activeJid; }) || null) : null;
+                return JSON.stringify({
+                    ok: true,
+                    active: activeItem,
+                    groups: list,
+                    layers: layers
+                });
+            };
         })();
         """
     }
 
-    @MainActor
-    static func hookEngineUserScript() -> WKUserScript? {
-        autoreleasepool {
+    private static let hookCacheLock = NSLock()
+    private static var cachedRawHookJS: String? = nil
+
+    /// Reads 708 KB lander_hook.js on a utility background queue during app startup so cold boot never blocks the main thread.
+    static func preloadHookSourceInBackground() {
+        hookCacheLock.lock()
+        let alreadyLoaded = (cachedRawHookJS != nil)
+        hookCacheLock.unlock()
+        guard !alreadyLoaded else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
             guard let hookURL = Bundle.main.url(forResource: "lander_hook", withExtension: "js", subdirectory: "Hook"),
                   let rawJS = try? String(contentsOf: hookURL, encoding: .utf8),
                   rawJS.utf8.count > 10_000 else {
-                return nil
+                return
             }
-            let guardedHook = """
-            if ((function () {
+            hookCacheLock.lock()
+            if cachedRawHookJS == nil {
+                cachedRawHookJS = rawJS
+            }
+            hookCacheLock.unlock()
+        }
+    }
+
+    static func cachedHookJavaScript() -> String? {
+        hookCacheLock.lock()
+        if let cached = cachedRawHookJS {
+            hookCacheLock.unlock()
+            return cached
+        }
+        hookCacheLock.unlock()
+        guard let hookURL = Bundle.main.url(forResource: "lander_hook", withExtension: "js", subdirectory: "Hook"),
+              let rawJS = try? String(contentsOf: hookURL, encoding: .utf8),
+              rawJS.utf8.count > 10_000 else {
+            return nil
+        }
+        hookCacheLock.lock()
+        cachedRawHookJS = rawJS
+        hookCacheLock.unlock()
+        return rawJS
+    }
+
+    /// Deferred Audio Hook bootstrap JS injected AFTER WhatsApp Web paints so launch & chat opening stay blazing fast.
+    static func deferredHookBootstrapJS() -> String? {
+        autoreleasepool {
+            guard let rawJS = cachedHookJavaScript() else { return nil }
+            return """
+            (function () {
                 var h = (window.location && window.location.hostname || "").toLowerCase();
                 var isWA = h === "web.whatsapp.com" || h === "whatsapp.com" || h.endsWith(".whatsapp.com");
                 if (!isWA || window.__landerHookBootstrapped) return false;
@@ -678,31 +1088,31 @@ enum WhatsAppIdentityScripts {
                 window.__landerHookStreamHidden = true;
                 window.__landerHookUserVisible = false;
                 window.__landerPlatformApp = "whatsapp-pc";
-                return true;
-            })()) {
                 try {
             \(rawJS)
                 } catch (err) {
                     console.error("[WhatsAppPC] Audio Hook bootstrap error:", err);
                 }
-            }
+                return true;
+            })();
             """
-            return WKUserScript(
-                source: guardedHook,
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: true
-            )
         }
+    }
+
+    @MainActor
+    static func hookEngineUserScript() -> WKUserScript? {
+        guard let js = deferredHookBootstrapJS() else { return nil }
+        return WKUserScript(
+            source: js,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
     }
 
     @MainActor
     static func stealthHookUIUserScript() -> WKUserScript? {
         autoreleasepool {
-            guard let hookURL = Bundle.main.url(forResource: "lander_hook", withExtension: "js", subdirectory: "Hook"),
-                  let rawJS = try? String(contentsOf: hookURL, encoding: .utf8),
-                  rawJS.utf8.count > 10_000 else {
-                return nil
-            }
+            guard let rawJS = cachedHookJavaScript() else { return nil }
             let guardedStealthUI = """
             if (!window.__landerStealthUIBootstrapped) {
                 window.__landerStealthUIBootstrapped = true;
