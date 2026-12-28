@@ -693,26 +693,38 @@ enum WhatsAppIdentityScripts {
                 }, { once: true });
             }
 
-            // 6) 3-Layer Zero-Fail WhatsApp Group JID Extractor (DOM/Fiber + WAWeb Store + IndexedDB model-storage)
-            window.__landerExtractGroupJIDs = async function () {
-                const JID_EXACT_RE = /^\\d{8,24}(?:-\\d{5,16})?@g\\.us$/;
-                const JID_INLINE_RE = /(\\d{8,24}(?:-\\d{5,16})?@g\\.us)/;
-                const groupMap = new Map();
-                const layers = [];
-                let activeJid = null;
-                let activeSource = "";
+        })();
+        """
+    }
+
+    /// Self-contained 3-Layer WhatsApp Group JID Extractor (v1.1.1).
+    /// Runs synchronously via evaluateJavaScript (Layers 1A DOM + 1B React Fiber + 2 WAWeb Store) for <2ms instant return,
+    /// and pushes Layer 3 (IndexedDB model-storage -> chat + group-metadata) via window.webkit.messageHandlers.(nativeBridgeHandlerName).
+    static func groupJIDExtractorJS(reqId: String) -> String {
+        let safeReqId = reqId.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "")
+        return #"""
+        (function () {
+            try {
+                var REQ_ID = "\#(safeReqId)";
+                var BRIDGE_NAME = "\#(nativeBridgeHandlerName)";
+                var JID_EXACT_RE = /^\d{8,24}(?:-\d{5,16})?@g\.us$/;
+                var JID_INLINE_RE = /(\d{8,24}(?:-\d{5,16})?@g\.us)/;
+                var groupMap = new Map();
+                var layers = [];
+                var activeJid = null;
+                var activeSource = "";
 
                 function cleanText(v) {
-                    return typeof v === "string" ? v.replace(/\\s+/g, " ").trim() : "";
+                    return typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
                 }
                 function normName(v) {
                     return cleanText(v).toLowerCase();
                 }
                 function upsertGroup(jid, info) {
                     if (typeof jid !== "string") return;
-                    const cleanJid = jid.trim();
+                    var cleanJid = jid.trim();
                     if (!JID_EXACT_RE.test(cleanJid)) return;
-                    const prev = groupMap.get(cleanJid) || {
+                    var prev = groupMap.get(cleanJid) || {
                         jid: cleanJid,
                         name: "",
                         participants: 0,
@@ -720,14 +732,14 @@ enum WhatsAppIdentityScripts {
                         lastTs: 0,
                         source: ""
                     };
-                    const nextName = cleanText(info && info.name);
+                    var nextName = cleanText(info && info.name);
                     if (nextName && (!prev.name || prev.name === cleanJid)) {
                         prev.name = nextName;
                     }
-                    const nextParts = Number(info && info.participants) || 0;
+                    var nextParts = Number(info && info.participants) || 0;
                     if (nextParts > prev.participants) prev.participants = nextParts;
                     if (info && info.pinned) prev.pinned = true;
-                    const nextTs = Number(info && info.lastTs) || 0;
+                    var nextTs = Number(info && info.lastTs) || 0;
                     if (nextTs > prev.lastTs) prev.lastTs = nextTs;
                     if (info && info.source && !prev.source) prev.source = String(info.source);
                     groupMap.set(cleanJid, prev);
@@ -736,7 +748,7 @@ enum WhatsAppIdentityScripts {
                 function extractJidFromObj(obj, depth, seen) {
                     if (!obj || depth > 7) return null;
                     if (typeof obj === "string") {
-                        const m = obj.match(JID_INLINE_RE);
+                        var m = obj.match(JID_INLINE_RE);
                         return m ? m[1] : null;
                     }
                     if (typeof obj !== "object") return null;
@@ -745,14 +757,14 @@ enum WhatsAppIdentityScripts {
                     try {
                         if (typeof obj._serialized === "string" && JID_EXACT_RE.test(obj._serialized)) return obj._serialized;
                         if (typeof obj.user === "string" && obj.server === "g.us") {
-                            const composed = obj.user + "@g.us";
+                            var composed = obj.user + "@g.us";
                             if (JID_EXACT_RE.test(composed)) return composed;
                         }
-                        const hotKeys = ["chat", "id", "wid", "chatId", "groupMetadata", "model", "msg", "item", "data", "props", "memoizedProps", "pendingProps"];
-                        for (let i = 0; i < hotKeys.length; i++) {
-                            const k = hotKeys[i];
+                        var hotKeys = ["chat", "id", "wid", "chatId", "groupMetadata", "model", "msg", "item", "data", "props", "memoizedProps", "pendingProps", "contact"];
+                        for (var i = 0; i < hotKeys.length; i++) {
+                            var k = hotKeys[i];
                             if (k in obj && obj[k] != null) {
-                                const hit = extractJidFromObj(obj[k], depth + 1, seen);
+                                var hit = extractJidFromObj(obj[k], depth + 1, seen);
                                 if (hit) return hit;
                             }
                         }
@@ -760,26 +772,27 @@ enum WhatsAppIdentityScripts {
                     return null;
                 }
 
-                function scanFiberForGroupJid(el) {
+                function scanFiberForGroupJid(el, maxSteps) {
                     if (!el) return null;
+                    var limit = maxSteps || 28;
                     try {
-                        const keys = Object.keys(el);
-                        let fiber = null;
-                        for (let i = 0; i < keys.length; i++) {
-                            const k = keys[i];
-                            if (k.startsWith("__reactProps$") || k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
-                                const hit = extractJidFromObj(el[k], 0, new WeakSet());
+                        var keys = Object.keys(el);
+                        var fiber = null;
+                        for (var i = 0; i < keys.length; i++) {
+                            var k = keys[i];
+                            if (k.indexOf("__reactProps$") === 0 || k.indexOf("__reactFiber$") === 0 || k.indexOf("__reactInternalInstance$") === 0) {
+                                var hit = extractJidFromObj(el[k], 0, new WeakSet());
                                 if (hit) return hit;
-                                if (!fiber && (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"))) {
+                                if (!fiber && (k.indexOf("__reactFiber$") === 0 || k.indexOf("__reactInternalInstance$") === 0)) {
                                     fiber = el[k];
                                 }
                             }
                         }
-                        let cur = fiber;
-                        let steps = 0;
-                        while (cur && steps < 28) {
-                            const hit = extractJidFromObj(cur.memoizedProps, 0, new WeakSet());
-                            if (hit) return hit;
+                        var cur = fiber;
+                        var steps = 0;
+                        while (cur && steps < limit) {
+                            var hit2 = extractJidFromObj(cur.memoizedProps, 0, new WeakSet());
+                            if (hit2) return hit2;
                             cur = cur.return;
                             steps++;
                         }
@@ -787,12 +800,12 @@ enum WhatsAppIdentityScripts {
                     return null;
                 }
 
-                // Read currently open #main header title (helps name active group & match fallback)
-                let headerTitle = "";
+                // Read currently open #main header title
+                var headerTitle = "";
                 try {
-                    const mainEl = document.querySelector("#main");
+                    var mainEl = document.querySelector("#main");
                     if (mainEl) {
-                        const titleEl =
+                        var titleEl =
                             mainEl.querySelector("header span[dir='auto']") ||
                             mainEl.querySelector("header [title]") ||
                             mainEl.querySelector("header span");
@@ -800,12 +813,12 @@ enum WhatsAppIdentityScripts {
                             headerTitle = cleanText(titleEl.getAttribute("title") || titleEl.textContent || "");
                         }
 
-                        // LAYER 1A: Direct [data-id*="@g.us"] scan inside open chat #main (instant <1ms!)
-                        const dataNodes = mainEl.querySelectorAll("[data-id*='@g.us']");
+                        // LAYER 1A: Direct [data-id*="@g.us"] scan inside open chat #main
+                        var dataNodes = mainEl.querySelectorAll("[data-id*='@g.us']");
                         if (dataNodes && dataNodes.length > 0) {
-                            for (let i = dataNodes.length - 1; i >= Math.max(0, dataNodes.length - 20); i--) {
-                                const attr = dataNodes[i].getAttribute("data-id") || "";
-                                const m = attr.match(JID_INLINE_RE);
+                            for (var i = dataNodes.length - 1; i >= Math.max(0, dataNodes.length - 25); i--) {
+                                var attr = dataNodes[i].getAttribute("data-id") || "";
+                                var m = attr.match(JID_INLINE_RE);
                                 if (m) {
                                     activeJid = m[1];
                                     activeSource = "dom";
@@ -817,14 +830,14 @@ enum WhatsAppIdentityScripts {
 
                         // LAYER 1B: React Fiber inspection on #main & header (works even in empty groups!)
                         if (!activeJid) {
-                            const probes = [
+                            var probes = [
                                 mainEl,
                                 mainEl.querySelector("header"),
                                 mainEl.querySelector("[role='application']"),
                                 document.querySelector("#pane-side [aria-selected='true']")
                             ];
-                            for (let p = 0; p < probes.length; p++) {
-                                const hit = scanFiberForGroupJid(probes[p]);
+                            for (var p = 0; p < probes.length; p++) {
+                                var hit = scanFiberForGroupJid(probes[p], 30);
                                 if (hit) {
                                     activeJid = hit;
                                     activeSource = "fiber";
@@ -837,200 +850,252 @@ enum WhatsAppIdentityScripts {
                     }
                 } catch (_) {}
 
-                // LAYER 2: WhatsApp Web internal ChatCollection via window.require (fast, includes all loaded chats)
+                // LAYER 1C: Scan visible sidebar chat rows (#pane-side) for group JIDs via DOM & React Fiber
                 try {
+                    var pane = document.querySelector("#pane-side");
+                    if (pane) {
+                        var paneDataNodes = pane.querySelectorAll("[data-id*='@g.us']");
+                        for (var d = 0; d < Math.min(paneDataNodes.length, 100); d++) {
+                            var da = paneDataNodes[d].getAttribute("data-id") || "";
+                            var dm = da.match(JID_INLINE_RE);
+                            if (dm) upsertGroup(dm[1], { source: "pane-dom" });
+                        }
+                        var rows = pane.querySelectorAll("[role='listitem'], [role='row']");
+                        var paneHits = 0;
+                        for (var r = 0; r < Math.min(rows.length, 80); r++) {
+                            var rowEl = rows[r];
+                            var rJid = scanFiberForGroupJid(rowEl, 10);
+                            if (rJid) {
+                                var rTitleEl = rowEl.querySelector("span[title], [dir='auto']");
+                                var rName = rTitleEl ? cleanText(rTitleEl.getAttribute("title") || rTitleEl.textContent || "") : "";
+                                upsertGroup(rJid, { name: rName, source: "pane-fiber" });
+                                paneHits++;
+                            }
+                        }
+                        if (paneHits > 0) layers.push("pane-fiber");
+                    }
+                } catch (_) {}
+
+                // LAYER 2: WhatsApp Web internal ChatCollection via window.require / window.Store
+                try {
+                    var chatCol = null;
                     if (typeof window.require === "function") {
-                        const modNames = ["WAWebChatCollection", "WAWebCollections", "WAWebStore"];
-                        let chatCol = null;
-                        for (let i = 0; i < modNames.length; i++) {
+                        var modNames = ["WAWebChatCollection", "WAWebCollections", "WAWebStore"];
+                        for (var mi = 0; mi < modNames.length; mi++) {
                             try {
-                                const mod = window.require(modNames[i]);
+                                var mod = window.require(modNames[mi]);
                                 if (!mod) continue;
-                                const candidate = mod.ChatCollection || mod.Chat || mod.default || mod;
+                                var candidate = mod.ChatCollection || mod.Chat || mod.default || mod;
                                 if (candidate && typeof candidate.getModelsArray === "function") {
                                     chatCol = candidate;
                                     break;
                                 }
                             } catch (_) {}
                         }
-                        if (chatCol) {
-                            layers.push("store");
-                            try {
-                                const activeModel = typeof chatCol.getActive === "function" ? chatCol.getActive() : null;
-                                if (activeModel && activeModel.id && typeof activeModel.id._serialized === "string" && JID_EXACT_RE.test(activeModel.id._serialized)) {
-                                    activeJid = activeModel.id._serialized;
-                                    activeSource = activeSource || "store";
-                                }
-                            } catch (_) {}
-                            const models = chatCol.getModelsArray() || [];
-                            for (let i = 0; i < models.length; i++) {
-                                const c = models[i];
-                                if (!c || !c.id) continue;
-                                const jid = typeof c.id._serialized === "string"
-                                    ? c.id._serialized
-                                    : (c.id.user && c.id.server === "g.us" ? (c.id.user + "@g.us") : "");
-                                if (!JID_EXACT_RE.test(jid)) continue;
-                                const gMeta = c.groupMetadata || null;
-                                const parts = gMeta && gMeta.participants
-                                    ? (typeof gMeta.participants.length === "number" ? gMeta.participants.length : (Array.isArray(gMeta.participants._models) ? gMeta.participants._models.length : 0))
-                                    : 0;
-                                const title = cleanText(
-                                    c.formattedTitle ||
-                                    c.name ||
-                                    (gMeta && gMeta.subject) ||
-                                    (c.contact && (c.contact.name || c.contact.formattedName || c.contact.pushname)) ||
-                                    ""
-                                );
-                                upsertGroup(jid, {
-                                    name: title,
-                                    participants: parts,
-                                    pinned: Boolean(c.pin),
-                                    lastTs: Number(c.t || 0),
-                                    source: "store"
-                                });
-                            }
-                        }
                     }
-                } catch (_) {}
-
-                // LAYER 3: Direct IndexedDB read (model-storage -> chat + group-metadata) — 100% immune to UI/Webpack updates!
-                try {
-                    const idbResult = await new Promise(function (resolve) {
-                        let done = false;
-                        const finish = function (val) {
-                            if (done) return;
-                            done = true;
-                            resolve(val);
-                        };
-                        const timer = setTimeout(function () { finish(null); }, 1500);
-                        try {
-                            if (typeof indexedDB === "undefined") {
-                                clearTimeout(timer);
-                                finish(null);
-                                return;
-                            }
-                            const req = indexedDB.open("model-storage");
-                            req.onupgradeneeded = function () { try { if (req.transaction) req.transaction.abort(); } catch (_) {} };
-                            req.onerror = function () { clearTimeout(timer); finish(null); };
-                            req.onblocked = function () { clearTimeout(timer); finish(null); };
-                            req.onsuccess = function () {
-                                const db = req.result;
-                                if (!db) { clearTimeout(timer); finish(null); return; }
-                                const stores = [];
-                                if (db.objectStoreNames.contains("chat")) stores.push("chat");
-                                if (db.objectStoreNames.contains("group-metadata")) stores.push("group-metadata");
-                                if (!stores.length) {
-                                    try { db.close(); } catch (_) {}
-                                    clearTimeout(timer);
-                                    finish(null);
-                                    return;
-                                }
-                                try {
-                                    const tx = db.transaction(stores, "readonly");
-                                    const out = { chats: [], metas: [] };
-                                    if (stores.indexOf("chat") !== -1) {
-                                        const cReq = tx.objectStore("chat").getAll();
-                                        cReq.onsuccess = function () { out.chats = Array.isArray(cReq.result) ? cReq.result : []; };
-                                    }
-                                    if (stores.indexOf("group-metadata") !== -1) {
-                                        const mReq = tx.objectStore("group-metadata").getAll();
-                                        mReq.onsuccess = function () { out.metas = Array.isArray(mReq.result) ? mReq.result : []; };
-                                    }
-                                    tx.oncomplete = function () {
-                                        try { db.close(); } catch (_) {}
-                                        clearTimeout(timer);
-                                        finish(out);
-                                    };
-                                    tx.onerror = function () {
-                                        try { db.close(); } catch (_) {}
-                                        clearTimeout(timer);
-                                        finish(out);
-                                    };
-                                } catch (_) {
-                                    try { db.close(); } catch (__) {}
-                                    clearTimeout(timer);
-                                    finish(null);
-                                }
-                            };
-                        } catch (_) {
-                            clearTimeout(timer);
-                            finish(null);
-                        }
-                    });
-                    if (idbResult) {
-                        layers.push("indexeddb");
-                        const metas = idbResult.metas || [];
-                        for (let i = 0; i < metas.length; i++) {
-                            const gm = metas[i];
-                            if (!gm) continue;
-                            const gid = typeof gm.id === "string" ? gm.id : (gm.id && gm.id._serialized ? gm.id._serialized : "");
-                            if (!JID_EXACT_RE.test(gid)) continue;
-                            const pCount = Array.isArray(gm.participants) ? gm.participants.length : 0;
-                            upsertGroup(gid, {
-                                name: cleanText(gm.subject || gm.name || ""),
-                                participants: pCount,
-                                source: "indexeddb"
-                            });
-                        }
-                        const chats = idbResult.chats || [];
-                        for (let i = 0; i < chats.length; i++) {
-                            const ch = chats[i];
+                    if (!chatCol && window.Store && window.Store.Chat && typeof window.Store.Chat.getModelsArray === "function") {
+                        chatCol = window.Store.Chat;
+                    }
+                    if (chatCol) {
+                        var models = chatCol.getModelsArray() || [];
+                        var storeHits = 0;
+                        for (var ci = 0; ci < models.length; ci++) {
+                            var ch = models[ci];
                             if (!ch) continue;
-                            const cid = typeof ch.id === "string" ? ch.id : (ch.id && ch.id._serialized ? ch.id._serialized : "");
-                            if (!JID_EXACT_RE.test(cid)) continue;
-                            upsertGroup(cid, {
-                                name: cleanText(ch.name || ch.formattedTitle || ""),
-                                pinned: Boolean(ch.pin),
-                                lastTs: Number(ch.t || 0),
-                                source: "indexeddb"
+                            var idObj = ch.id || ch.__x_id;
+                            var jid = typeof idObj === "string"
+                                ? idObj
+                                : (idObj && typeof idObj._serialized === "string"
+                                    ? idObj._serialized
+                                    : (idObj && idObj.user && idObj.server === "g.us" ? (idObj.user + "@g.us") : ""));
+                            if (!JID_EXACT_RE.test(jid)) continue;
+                            var gm = ch.groupMetadata || ch.__x_groupMetadata || null;
+                            var partCount = 0;
+                            if (gm && gm.participants) {
+                                if (typeof gm.participants.length === "number") partCount = gm.participants.length;
+                                else if (typeof gm.participants.getModelsArray === "function") partCount = gm.participants.getModelsArray().length;
+                            }
+                            var name = cleanText(ch.formattedTitle || ch.name || (gm && gm.subject) || (ch.contact && (ch.contact.name || ch.contact.pushname)) || "");
+                            upsertGroup(jid, {
+                                name: name,
+                                participants: partCount,
+                                pinned: Boolean(ch.pin || ch.__x_pin),
+                                lastTs: Number(ch.t || ch.__x_t || 0),
+                                source: "store"
                             });
+                            storeHits++;
+                            if (!activeJid && (ch.active || ch.__x_active)) {
+                                activeJid = jid;
+                                activeSource = "store";
+                            }
                         }
+                        if (storeHits > 0) layers.push("store");
                     }
                 } catch (_) {}
 
-                // Smart fallback: if a group chat is open in #main (headerTitle) and Layer 1/2 missed its JID, match by title!
-                if (!activeJid && headerTitle) {
-                    const targetNorm = normName(headerTitle);
-                    let bestMatch = null;
-                    groupMap.forEach(function (g) {
-                        if (!bestMatch && normName(g.name) === targetNorm) {
-                            bestMatch = g;
+                function matchActiveByHeaderTitle() {
+                    if (!activeJid && headerTitle) {
+                        var targetNorm = normName(headerTitle);
+                        var best = null;
+                        groupMap.forEach(function (g) {
+                            if (!best && normName(g.name) === targetNorm) best = g;
+                        });
+                        if (best) {
+                            activeJid = best.jid;
+                            activeSource = "title-match";
                         }
-                    });
-                    if (bestMatch) {
-                        activeJid = bestMatch.jid;
-                        activeSource = "title-match";
                     }
                 }
 
-                const list = [];
-                groupMap.forEach(function (g) {
-                    list.push({
-                        jid: g.jid,
-                        name: g.name || "Grupo sin nombre",
-                        participants: g.participants || 0,
-                        isActive: Boolean(activeJid && g.jid === activeJid),
-                        pinned: Boolean(g.pinned),
-                        lastTs: g.lastTs || 0,
-                        source: g.source || "indexeddb"
+                function buildPayload(phase) {
+                    matchActiveByHeaderTitle();
+                    var list = [];
+                    groupMap.forEach(function (g) {
+                        list.push({
+                            jid: g.jid,
+                            name: g.name || "Grupo sin nombre",
+                            participants: g.participants || 0,
+                            isActive: Boolean(activeJid && g.jid === activeJid),
+                            pinned: Boolean(g.pinned),
+                            lastTs: g.lastTs || 0,
+                            source: g.source || "dom"
+                        });
                     });
-                });
-                list.sort(function (a, b) {
-                    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
-                    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-                    if (b.lastTs !== a.lastTs) return b.lastTs - a.lastTs;
-                    return a.name.localeCompare(b.name);
-                });
-                const activeItem = activeJid ? (list.find(function (x) { return x.jid === activeJid; }) || null) : null;
+                    list.sort(function (a, b) {
+                        if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+                        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+                        if (b.lastTs !== a.lastTs) return b.lastTs - a.lastTs;
+                        return a.name.localeCompare(b.name);
+                    });
+                    var activeItem = activeJid ? (list.find(function (x) { return x.jid === activeJid; }) || null) : null;
+                    return {
+                        ok: true,
+                        phase: phase,
+                        active: activeItem,
+                        groups: list,
+                        layers: layers.slice()
+                    };
+                }
+
+                function postFullResult() {
+                    try {
+                        var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[BRIDGE_NAME];
+                        if (handler && typeof handler.postMessage === "function") {
+                            handler.postMessage({
+                                type: "groupJIDResult",
+                                reqId: REQ_ID,
+                                json: JSON.stringify(buildPayload("full"))
+                            });
+                        }
+                    } catch (_) {}
+                }
+
+                // LAYER 3 (Async): Direct IndexedDB read (model-storage -> chat + group-metadata), pushed via native bridge!
+                setTimeout(function () {
+                    var finished = false;
+                    function doneIDB() {
+                        if (finished) return;
+                        finished = true;
+                        postFullResult();
+                    }
+                    var guardTimer = setTimeout(doneIDB, 2000);
+                    try {
+                        if (typeof indexedDB === "undefined") {
+                            clearTimeout(guardTimer);
+                            doneIDB();
+                            return;
+                        }
+                        var req = indexedDB.open("model-storage");
+                        req.onupgradeneeded = function () {
+                            try { if (req.transaction) req.transaction.abort(); } catch (_) {}
+                        };
+                        req.onerror = function () { clearTimeout(guardTimer); doneIDB(); };
+                        req.onblocked = function () { clearTimeout(guardTimer); doneIDB(); };
+                        req.onsuccess = function () {
+                            var db = req.result;
+                            if (!db) { clearTimeout(guardTimer); doneIDB(); return; }
+                            var stores = [];
+                            if (db.objectStoreNames.contains("chat")) stores.push("chat");
+                            if (db.objectStoreNames.contains("group-metadata")) stores.push("group-metadata");
+                            if (!stores.length) {
+                                try { db.close(); } catch (_) {}
+                                clearTimeout(guardTimer);
+                                doneIDB();
+                                return;
+                            }
+                            try {
+                                var tx = db.transaction(stores, "readonly");
+                                var idbChats = [];
+                                var idbMetas = [];
+                                if (stores.indexOf("chat") !== -1) {
+                                    var cReq = tx.objectStore("chat").getAll();
+                                    cReq.onsuccess = function () { idbChats = Array.isArray(cReq.result) ? cReq.result : []; };
+                                }
+                                if (stores.indexOf("group-metadata") !== -1) {
+                                    var mReq = tx.objectStore("group-metadata").getAll();
+                                    mReq.onsuccess = function () { idbMetas = Array.isArray(mReq.result) ? mReq.result : []; };
+                                }
+                                tx.oncomplete = function () {
+                                    try { db.close(); } catch (_) {}
+                                    layers.push("indexeddb");
+                                    for (var i = 0; i < idbMetas.length; i++) {
+                                        var gm = idbMetas[i];
+                                        if (!gm) continue;
+                                        var gid = typeof gm.id === "string" ? gm.id : (gm.id && gm.id._serialized ? gm.id._serialized : "");
+                                        if (!JID_EXACT_RE.test(gid)) continue;
+                                        var pCount = Array.isArray(gm.participants) ? gm.participants.length : 0;
+                                        upsertGroup(gid, {
+                                            name: cleanText(gm.subject || gm.name || ""),
+                                            participants: pCount,
+                                            source: "indexeddb"
+                                        });
+                                    }
+                                    for (var j = 0; j < idbChats.length; j++) {
+                                        var ch = idbChats[j];
+                                        if (!ch) continue;
+                                        var cid = typeof ch.id === "string" ? ch.id : (ch.id && ch.id._serialized ? ch.id._serialized : "");
+                                        if (!JID_EXACT_RE.test(cid)) continue;
+                                        upsertGroup(cid, {
+                                            name: cleanText(ch.name || ch.formattedTitle || ""),
+                                            pinned: Boolean(ch.pin),
+                                            lastTs: Number(ch.t || 0),
+                                            source: "indexeddb"
+                                        });
+                                    }
+                                    clearTimeout(guardTimer);
+                                    doneIDB();
+                                };
+                                tx.onerror = function () {
+                                    try { db.close(); } catch (_) {}
+                                    clearTimeout(guardTimer);
+                                    doneIDB();
+                                };
+                            } catch (_) {
+                                try { db.close(); } catch (__) {}
+                                clearTimeout(guardTimer);
+                                doneIDB();
+                            }
+                        };
+                    } catch (_) {
+                        clearTimeout(guardTimer);
+                        doneIDB();
+                    }
+                }, 0);
+
+                // Return instant sync Phase 1 JSON immediately to Swift evaluateJavaScript!
+                return JSON.stringify(buildPayload("fast"));
+            } catch (err) {
                 return JSON.stringify({
-                    ok: true,
-                    active: activeItem,
-                    groups: list,
-                    layers: layers
+                    ok: false,
+                    phase: "error",
+                    active: null,
+                    groups: [],
+                    layers: [],
+                    error: String((err && err.message) || err)
                 });
-            };
+            }
         })();
-        """
+        """#
     }
 
     private static let hookCacheLock = NSLock()

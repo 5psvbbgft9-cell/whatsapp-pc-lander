@@ -22,10 +22,6 @@ struct ContentView: View {
     @State private var showGroupJIDSheet: Bool = false
     @State private var jidToastMessage: String? = nil
     @State private var jidToastTask: Task<Void, Never>? = nil
-    @State private var activeGroupJID: WhatsAppGroupJIDItem? = nil
-    @State private var groupJIDList: [WhatsAppGroupJIDItem] = []
-    @State private var isLoadingGroupJIDs: Bool = false
-    @State private var groupJIDError: String? = nil
 
     private let bgDark = Color(red: 11/255, green: 20/255, blue: 26/255)
     private let cardBG = Color(red: 17/255, green: 27/255, blue: 33/255)
@@ -140,6 +136,11 @@ struct ContentView: View {
                 hasMountedHook = true
             }
             WhatsAppVoiceModule.shared.requestMicrophonePermission()
+            controller.onGroupJIDAutoCopied = { item in
+                UIPasteboard.general.string = item.jid
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                showJIDToast("JID copiado: \(item.jid)")
+            }
         }
         .onChange(of: preferences.hookVisible) { _, newValue in
             if newValue {
@@ -177,10 +178,10 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showGroupJIDSheet) {
             GroupJIDExtractorSheet(
-                activeGroup: activeGroupJID,
-                groups: groupJIDList,
-                isLoading: isLoadingGroupJIDs,
-                errorMessage: groupJIDError,
+                activeGroup: controller.activeGroupJID,
+                groups: controller.groupJIDList,
+                isLoading: controller.isLoadingGroupJIDs,
+                errorMessage: controller.groupJIDError,
                 onRefresh: {
                     triggerGroupJIDExtraction(autoCopyActive: false, openSheet: false)
                 },
@@ -487,23 +488,10 @@ struct ContentView: View {
     }
 
     private func triggerGroupJIDExtraction(autoCopyActive: Bool, openSheet: Bool) {
-        isLoadingGroupJIDs = true
-        groupJIDError = nil
         if openSheet {
             showGroupJIDSheet = true
         }
-        Task { @MainActor in
-            let result = await controller.fetchGroupJIDs()
-            activeGroupJID = result.active
-            groupJIDList = result.groups
-            groupJIDError = result.error
-            isLoadingGroupJIDs = false
-            if autoCopyActive, let active = result.active {
-                UIPasteboard.general.string = active.jid
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-                showJIDToast("JID copiado: \(active.jid)")
-            }
-        }
+        controller.extractGroupJIDs(autoCopyActive: autoCopyActive)
     }
 
     // MARK: - Error Overlay
@@ -563,7 +551,7 @@ private struct WhatsAppLaunchSplash: View {
                         .font(.system(size: 11, weight: .bold))
                         .tracking(1.6)
                         .foregroundColor(Color(red: 134/255, green: 150/255, blue: 160/255))
-                    Text("WhatsApp PC by lander · v1.1.0")
+                    Text("WhatsApp PC by lander · v1.1.1")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(waGreen.opacity(0.75))
                 }

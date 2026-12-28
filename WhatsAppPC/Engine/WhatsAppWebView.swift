@@ -24,9 +24,11 @@ struct WhatsAppGroupJIDResult: Sendable {
 
 private struct WhatsAppGroupJIDPayload: Decodable {
     let ok: Bool?
+    let phase: String?
     let active: WhatsAppGroupJIDItem?
     let groups: [WhatsAppGroupJIDItem]?
     let layers: [String]?
+    let error: String?
 }
 
 @MainActor
@@ -39,6 +41,16 @@ final class WhatsAppWebController: ObservableObject {
     @Published var popupWebView: WKWebView? = nil
     @Published var shareFileURL: URL? = nil
     @Published var diagLogs: [String] = []
+    @Published var activeGroupJID: WhatsAppGroupJIDItem? = nil
+    @Published var groupJIDList: [WhatsAppGroupJIDItem] = []
+    @Published var isLoadingGroupJIDs: Bool = false
+    @Published var groupJIDError: String? = nil
+
+    var onGroupJIDAutoCopied: ((WhatsAppGroupJIDItem) -> Void)? = nil
+    private var currentGroupJIDReqId: String = ""
+    private var pendingAutoCopyForReqId: Bool = false
+    private var hasAutoCopiedCurrentReq: Bool = false
+    private var groupJIDTimeoutTask: Task<Void, Never>? = nil
 
     weak var containerView: WhatsAppContainerView?
     private var hasInjectedDeferredHook: Bool = false
@@ -184,50 +196,87 @@ final class WhatsAppWebController: ObservableObject {
         }
     }
 
-    func fetchGroupJIDs() async -> WhatsAppGroupJIDResult {
+    func extractGroupJIDs(autoCopyActive: Bool) {
         guard let webView = containerView?.webView else {
-            return WhatsAppGroupJIDResult(
-                active: nil,
-                groups: [],
-                layers: [],
-                error: "WhatsApp Web aún no está listo."
-            )
+            groupJIDError = "WhatsApp Web aún no está listo."
+            isLoadingGroupJIDs = false
+            return
         }
-        let js = """
-        return (typeof window.__landerExtractGroupJIDs === "function")
-            ? await window.__landerExtractGroupJIDs()
-            : JSON.stringify({ ok: false, active: null, groups: [], layers: [] });
-        """
-        do {
-            let rawResult = try await webView.callAsyncJavaScript(
-                js,
-                arguments: [:],
-                in: nil,
-                in: .page
-            )
-            guard let jsonStr = rawResult as? String,
-                  let data = jsonStr.data(using: .utf8) else {
-                return WhatsAppGroupJIDResult(
-                    active: nil,
-                    groups: [],
-                    layers: [],
-                    error: "No se recibió respuesta del extractor."
-                )
+
+        let reqId = UUID().uuidString
+        currentGroupJIDReqId = reqId
+        pendingAutoCopyForReqId = autoCopyActive
+        hasAutoCopiedCurrentReq = false
+        isLoadingGroupJIDs = true
+        groupJIDError = nil
+
+        groupJIDTimeoutTask?.cancel()
+        groupJIDTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled, let self, self.currentGroupJIDReqId == reqId else { return }
+            self.isLoadingGroupJIDs = false
+        }
+
+        let script = WhatsAppIdentityScripts.groupJIDExtractorJS(reqId: reqId)
+        webView.evaluateJavaScript(script) { [weak self] value, error in
+            Task { @MainActor [weak self] in
+                guard let self, self.currentGroupJIDReqId == reqId else { return }
+                if let jsonStr = value as? String {
+                    self.decodeAndApplyGroupJIDJSON(jsonStr, reqId: reqId, isFinal: false)
+                } else if let error {
+                    self.groupJIDError = "Error JS: \(error.localizedDescription)"
+                    self.isLoadingGroupJIDs = false
+                } else {
+                    self.groupJIDError = "Sin respuesta del extractor (tipo: \(String(describing: value)))."
+                    self.isLoadingGroupJIDs = false
+                }
             }
+        }
+    }
+
+    func handleAsyncGroupJIDResult(reqId: String, json: String) {
+        guard reqId == currentGroupJIDReqId else { return }
+        decodeAndApplyGroupJIDJSON(json, reqId: reqId, isFinal: true)
+    }
+
+    private func decodeAndApplyGroupJIDJSON(_ jsonStr: String, reqId: String, isFinal: Bool) {
+        guard reqId == currentGroupJIDReqId else { return }
+        guard let data = jsonStr.data(using: .utf8) else {
+            if isFinal || groupJIDList.isEmpty {
+                groupJIDError = "Respuesta inválida del extractor."
+            }
+            if isFinal { isLoadingGroupJIDs = false }
+            return
+        }
+        do {
             let payload = try JSONDecoder().decode(WhatsAppGroupJIDPayload.self, from: data)
-            return WhatsAppGroupJIDResult(
-                active: payload.active,
-                groups: payload.groups ?? [],
-                layers: payload.layers ?? [],
-                error: nil
-            )
+            if let active = payload.active {
+                activeGroupJID = active
+            } else if isFinal && activeGroupJID == nil {
+                activeGroupJID = nil
+            }
+            let incomingGroups = payload.groups ?? []
+            if !incomingGroups.isEmpty || isFinal {
+                groupJIDList = incomingGroups
+            }
+            if let jsErr = payload.error, !jsErr.isEmpty, groupJIDList.isEmpty {
+                groupJIDError = jsErr
+            } else {
+                groupJIDError = nil
+            }
+            if pendingAutoCopyForReqId && !hasAutoCopiedCurrentReq, let active = activeGroupJID {
+                hasAutoCopiedCurrentReq = true
+                onGroupJIDAutoCopied?(active)
+            }
+            if isFinal {
+                groupJIDTimeoutTask?.cancel()
+                isLoadingGroupJIDs = false
+            }
         } catch {
-            return WhatsAppGroupJIDResult(
-                active: nil,
-                groups: [],
-                layers: [],
-                error: error.localizedDescription
-            )
+            if isFinal || groupJIDList.isEmpty {
+                groupJIDError = "Error decodificando JIDs: \(error.localizedDescription)"
+            }
+            if isFinal { isLoadingGroupJIDs = false }
         }
     }
 
@@ -883,6 +932,11 @@ struct WhatsAppWebView: UIViewRepresentable {
             case "nativeAudioStop":
                 let slot = (body["slot"] as? NSNumber)?.intValue ?? 1
                 DiscordNativeAudioStreamer.shared.stopStreaming(slot: slot)
+            case "groupJIDResult":
+                if let reqId = body["reqId"] as? String,
+                   let json = body["json"] as? String {
+                    controller.handleAsyncGroupJIDResult(reqId: reqId, json: json)
+                }
             default:
                 break
             }
